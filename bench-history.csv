@@ -116,3 +116,16 @@ timestamp,commit,branch,benchmark,estimate_ns
 2026-08-20T18:58:19Z,27c9948,main,hwp_mask_has_bit,8
 2026-08-20T18:58:19Z,27c9948,main,negotiate_format_pick,10
 2026-08-20T18:58:19Z,27c9948,main,ring_200ms_playback,83065
+2026-12-06T03:40:04Z,d2ab2e7,main,bytes_per_frame,12
+2026-12-06T03:40:04Z,d2ab2e7,main,frames_to_bytes,12
+2026-12-06T03:40:04Z,d2ab2e7,main,ms_to_frames,6
+2026-12-06T03:40:04Z,d2ab2e7,main,alsa_for,4
+2026-12-06T03:40:04Z,d2ab2e7,main,ring_used,8
+2026-12-06T03:40:04Z,d2ab2e7,main,ring_write_64b,165
+2026-12-06T03:40:04Z,d2ab2e7,main,ring_read_64b,307
+2026-12-06T03:40:04Z,d2ab2e7,main,hwp_init_any,999
+2026-12-06T03:40:04Z,d2ab2e7,main,hwp_mask_set_value,22
+2026-12-06T03:40:04Z,d2ab2e7,main,hwp_interval_set_exact,11
+2026-12-06T03:40:04Z,d2ab2e7,main,hwp_mask_has_bit,9
+2026-12-06T03:40:04Z,d2ab2e7,main,negotiate_format_pick,11
+2026-12-06T03:40:04Z,d2ab2e7,main,ring_200ms_playback,80758

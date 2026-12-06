@@ -553,13 +553,13 @@ fn _ctl_elem_id_get_name(buf_with_id, id_off, out_buf): i64 {
 # intervals to what the device actually supports. These accessors
 # read those narrowed values back out.
 
-# Test if mask `mask_idx` has bit `bit` set. Returns 0 or 1.
-fn _hwp_mask_has_bit(hwp, mask_idx, bit): i64 {
-    if (bit < 0)   { return 0; }
-    if (bit > 255) { return 0; }
+# Test if mask `mask_idx` has bit `bit` set. `: bool` since 1.3.0.
+fn _hwp_mask_has_bit(hwp, mask_idx, bit): bool {
+    if (bit < 0)   { return false; }
+    if (bit > 255) { return false; }
     var word_off = _hwp_mask_off(mask_idx) + (bit / 32) * 4;
     var word = load32(hwp + word_off);
-    return (word >> (bit & 31)) & 1;
+    return ((word >> (bit & 31)) & 1) != 0;
 }
 
 fn _hwp_interval_min(hwp, int_idx): i64 {
@@ -584,8 +584,8 @@ fn _hwp_interval_flags(hwp, int_idx): i64 {
     return load32(hwp + _hwp_interval_off(int_idx) + 8);
 }
 
-fn _hwp_interval_is_empty(hwp, int_idx): i64 {
-    return (_hwp_interval_flags(hwp, int_idx) >> 3) & 1;
+fn _hwp_interval_is_empty(hwp, int_idx): bool {
+    return ((_hwp_interval_flags(hwp, int_idx) >> 3) & 1) != 0;
 }
 
 # Lowest value the device actually accepts, honouring openmin.
@@ -606,18 +606,21 @@ fn _hwp_interval_hi(hwp, int_idx): i64 {
     return hi;
 }
 
-fn _hwp_interval_contains(hwp, int_idx, value): i64 {
-    if (_hwp_interval_is_empty(hwp, int_idx) == 1) { return 0; }
-    if (value < _hwp_interval_lo(hwp, int_idx))    { return 0; }
-    if (value > _hwp_interval_hi(hwp, int_idx))    { return 0; }
-    return 1;
+# `: bool` since 1.3.0. Reached only from tests (the read-side contract
+# of the interval flags, kept since 1.2.2); negotiate uses
+# _hwp_interval_clamp.
+fn _hwp_interval_contains(hwp, int_idx, value): bool {
+    if (_hwp_interval_is_empty(hwp, int_idx)) { return false; }
+    if (value < _hwp_interval_lo(hwp, int_idx))    { return false; }
+    if (value > _hwp_interval_hi(hwp, int_idx))    { return false; }
+    return true;
 }
 
 # Clamp `value` into what the device accepts. Returns -1 if the interval
 # is empty or inverted (lo > hi after the open-flag adjustment), which
 # the caller must treat as "no usable value", NOT as a picked one.
 fn _hwp_interval_clamp(hwp, int_idx, value): i64 {
-    if (_hwp_interval_is_empty(hwp, int_idx) == 1) { return 0 - 1; }
+    if (_hwp_interval_is_empty(hwp, int_idx)) { return 0 - 1; }
     var lo = _hwp_interval_lo(hwp, int_idx);
     var hi = _hwp_interval_hi(hwp, int_idx);
     if (lo > hi)    { return 0 - 1; }
@@ -1276,7 +1279,7 @@ fn audio_get_state(dev): i64 {
     #endif
 }
 
-# Check if PCM device is in running state
-fn audio_is_running(dev): i64 {
+# Check if PCM device is in running state. `: bool` since 1.3.0.
+fn audio_is_running(dev): bool {
     return audio_get_state(dev) == SND_PCM_STATE_RUNNING;
 }

@@ -51,7 +51,7 @@ jobs:
       # vani is ALL-STDLIB (yukti/patra folded into cyrius 6.4.3; no git
       # deps), and cyrius.lock IS committed: since cyrius 6.5.16 `cyrius
       # deps` locks the stdlib snapshot it vendors into lib/ (45 leaves at
-      # the 6.7.9 pin). This step used to say no lock was committed while
+      # the 6.7.18 pin). This step used to say no lock was committed while
       # one was, and that lock had gone stale: 112 rows, 67 of them for
       # leaves the pin does not vendor, written from a lib/ that was never
       # cleared. `--verify` now hashes the fresh lib/ against the committed
@@ -133,10 +133,10 @@ jobs:
         # or signature changed"), and changing `vani_ring_used`'s arity
         # exits 1 as well. The unmodified tree exits 0.
         #
-        # The core snapshot (docs/api-surface.core.snapshot, 24 symbols)
+        # The core snapshot (docs/api-surface.core.snapshot, 25 symbols)
         # is deliberately NOT gated here: it is derived from src/alsa.cyr
         # alone and `--scope=project` walks the whole tree, so it reports
-        # 108 against a 24-symbol baseline. The distlib drift gate below
+        # 109 against a 25-symbol baseline. The distlib drift gate below
         # already catches any change to the core bundle's contents.
         run: cyrius_api_surface --scope=project
 

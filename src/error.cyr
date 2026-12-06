@@ -72,20 +72,23 @@ fn vani_err_detail(e): i64 { return load64(e + 8); }
 # Default: silent. Consumers opt in via vani_observability_enable()
 # OR by configuring sakshi directly.
 
-var _vani_obs_enabled = 0;
+# A `: bool` since 1.3.0, as is vani_observability_is_enabled (both were
+# integers holding 1 / 0 — the same word, so integer callers are
+# unaffected).
+var _vani_obs_enabled: bool = false;
 
-fn vani_observability_enable(): i64 { _vani_obs_enabled = 1; return 0; }
-fn vani_observability_disable(): i64 { _vani_obs_enabled = 0; return 0; }
-fn vani_observability_is_enabled(): i64 { return _vani_obs_enabled; }
+fn vani_observability_enable(): i64 { _vani_obs_enabled = true; return 0; }
+fn vani_observability_disable(): i64 { _vani_obs_enabled = false; return 0; }
+fn vani_observability_is_enabled(): bool { return _vani_obs_enabled; }
 
 # Package-prefixed: a bare `_sk_emit_err` collided with mabda's helper of
 # the same name whenever both folds were in scope, and the last definition
 # won program-wide. CHANGELOG [1.2.8].
 fn _vani_sk_emit_err(code): i64 {
-    if (_vani_obs_enabled == 0) { return 0; }
+    if (!_vani_obs_enabled) { return 0; }
     var name = vani_err_name(code);
     var nlen = strlen(name);
-    if (vani_err_is_recoverable(code) == 1) {
+    if (vani_err_is_recoverable(code)) {
         sakshi_warn(name, nlen);
     } else {
         sakshi_error(name, nlen);
@@ -132,13 +135,13 @@ fn vani_result_unwrap(t, v): i64 {
 # ================================================================
 # XRUN states (underrun/overrun) are recoverable via re-prepare.
 # Suspended is recoverable via resume. Everything else is fatal to
-# the current device handle.
+# the current device handle. `: bool` since 1.3.0 (was `: i64` 1 / 0).
 
-fn vani_err_is_recoverable(code): i64 {
-    if (code == VANI_ERR_UNDERRUN)  { return 1; }
-    if (code == VANI_ERR_OVERRUN)   { return 1; }
-    if (code == VANI_ERR_SUSPENDED) { return 1; }
-    return 0;
+fn vani_err_is_recoverable(code): bool {
+    if (code == VANI_ERR_UNDERRUN)  { return true; }
+    if (code == VANI_ERR_OVERRUN)   { return true; }
+    if (code == VANI_ERR_SUSPENDED) { return true; }
+    return false;
 }
 
 # ================================================================

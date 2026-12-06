@@ -10,35 +10,36 @@
 
 | Field | Value |
 |-------|-------|
-| Current version | `1.2.11` (stable — **patch**, toolchain catch-up: pin `6.7.5` → `6.7.9`; `lib/` re-vendored and `cyrius.lock` regenerated from an empty `lib/` (45 rows, 28 hashes moved; yukti 2.3.16, patra 1.16.0, sakshi 2.5.8); `_audio_ioctl` fails closed on Windows as on agnos, so the PE build no longer warns at it. No public fn added, removed or re-aritied) |
+| Current version | `1.3.0` (stable — **minor**, the `: bool` predicates: nine predicates return `bool` (six public, three private), two mixer if-expressions, pin `6.7.9` → `6.7.18` with `lib/` + `cyrius.lock` re-vendored (45 rows, 32 hashes moved; yukti 2.3.18, patra 1.16.6, sakshi 2.5.10), `dist/vani.deps` 9 → 6. The bundles' toolchain floor rises — see below. No public fn added, removed or re-aritied) |
 | Released | 2026-12-06 |
-| Cyrius toolchain pin | `6.7.9` (since 1.2.11; `6.7.5` at 1.2.10, `6.6.18` at 1.2.9, `6.6.6` at 1.2.7–1.2.8) |
-| Dependency model | **all-stdlib** — no git overrides. `cyrius.lock` **is committed** (45 rows at 6.7.9 — the stdlib snapshot `cyrius deps` vendors) and CI runs `cyrius deps --verify` against it since 1.2.10; through 1.2.9 the docs said there was no lock while a stale 112-row one was committed. `yukti` + `patra` (and patra's transitive `atomic` / `sync` / `thread_local`) are stdlib modules as of the 0.9.9 all-stdlib cut. **The pin is the supply chain**: `cyrius build` resolves `include "lib/…"` from `$CYRIUS_HOME/versions/<pin>/lib`, *not* from the vendored `./lib/` — established by the 1.1.2 audit (canary in `lib/alloc.cyr`) and re-confirmed at 1.1.4 by a deliberate syntax error in `./lib/tagged.cyr` that the build sailed past, byte-identical. `./lib/` is editor/IDE support and the source of the `shadows version-pinned` warning only |
-| Distribution profiles | full (`dist/vani.cyr`, 117,337 B / **109** symbols) and core (`dist/vani-core.cyr`, 51,521 B / **25** symbols) |
+| Cyrius toolchain pin | `6.7.18` (since 1.3.0; `6.7.9` at 1.2.11, `6.7.5` at 1.2.10, `6.6.18` at 1.2.9, `6.6.6` at 1.2.7–1.2.8) |
+| Bundle toolchain floor | **`dist/vani-core.cyr` ≥ 6.7.3** (`bool` returns; through 1.2.11 it compiled on 6.6.2) · **`dist/vani.cyr` ≥ 6.7.16** when included alone (its 6-leaf requires block relies on yukti 2.3.18 bringing in patra / io / freelist). Measured at 1.3.0 by compiling each bundle under each pin. A consumer moves its pin before re-vendoring |
+| Dependency model | **all-stdlib** — no git overrides. `cyrius.lock` **is committed** (45 rows at 6.7.18 — the stdlib snapshot `cyrius deps` vendors) and CI runs `cyrius deps --verify` against it since 1.2.10; through 1.2.9 the docs said there was no lock while a stale 112-row one was committed. `yukti` + `patra` (and patra's transitive `atomic` / `sync` / `thread_local`) are stdlib modules as of the 0.9.9 all-stdlib cut. **The pin is the supply chain**: `cyrius build` resolves `include "lib/…"` from `$CYRIUS_HOME/versions/<pin>/lib`, *not* from the vendored `./lib/` — established by the 1.1.2 audit (canary in `lib/alloc.cyr`) and re-confirmed at 1.1.4 by a deliberate syntax error in `./lib/tagged.cyr` that the build sailed past, byte-identical. `./lib/` is editor/IDE support and the source of the `shadows version-pinned` warning only |
+| Distribution profiles | full (`dist/vani.cyr`, 117,800 B / **109** symbols) and core (`dist/vani-core.cyr`, 51,734 B / **25** symbols) |
 | API surface baseline | `docs/api-surface.snapshot` (**109** public fns) — `cyrius_api_surface --scope=project` reports "surface matches snapshot exactly"; `docs/api-surface.core.snapshot` (**25**). Grew by exactly one additive fn at 1.2.0 (`audio_set_params_fmt`), which is why 1.2.0 is a minor. **Now gated in CI** — the gate was verified to exit 1 on both a removal and an arity change |
-| Latest audit | [`docs/audit/2026-09-27-v1.2.6-audit.md`](../audit/2026-09-27-v1.2.6-audit.md) — release pass: the new open sequence, UAPI re-pinned against the 7.2 headers and 7.3-rc4 (0 mismatches), CVE window 2026-08-20 → 2026-09-27 (81 NVD records, none vani can mitigate). 1.2.3-1.2.5 shipped without audit docs; this one covers their window. Priors: [`v1.2.2`](../audit/2026-08-20-v1.2.2-audit.md) (structural close-out), [`v1.2.1`](../audit/2026-08-20-v1.2.1-audit.md) (code-level tail), [`v1.2.0`](../audit/2026-08-20-v1.2.0-audit.md) (the sweep — 5 lenses + adversarial verification, 50 of 55 findings re-rated) |
-| Architectures supported | x86_64-linux, aarch64-linux (since 0.9.0); agnos target builds clean (not a CI leg). Both bundles also compile for Windows/PE and Mach-O (x86 + arm64), where the opens return the null handle — re-verified at 1.2.7 (not CI legs) |
+| Latest audit | [`docs/audit/2026-12-06-v1.3.0-audit.md`](../audit/2026-12-06-v1.3.0-audit.md) — the 1.3.0 P(-1) sweep, covering 1.2.7 – 1.3.0: no CRITICAL / HIGH / MEDIUM finding in vani; UAPI re-pinned mechanically (132 rows, 0 mismatches against the 7.3 headers, identical against 7.4-rc5); CVE window 2026-09-27 → 2026-12-06 (133 NVD records, three reachable through vani's ioctls, none vani can mitigate); the toolchain floor recorded. Prior: [`v1.2.6`](../audit/2026-09-27-v1.2.6-audit.md) — release pass: the new open sequence, UAPI re-pinned against the 7.2 headers and 7.3-rc4 (0 mismatches), CVE window 2026-08-20 → 2026-09-27 (81 NVD records, none vani can mitigate). 1.2.3-1.2.5 shipped without audit docs; this one covers their window. Priors: [`v1.2.2`](../audit/2026-08-20-v1.2.2-audit.md) (structural close-out), [`v1.2.1`](../audit/2026-08-20-v1.2.1-audit.md) (code-level tail), [`v1.2.0`](../audit/2026-08-20-v1.2.0-audit.md) (the sweep — 5 lenses + adversarial verification, 50 of 55 findings re-rated) |
+| Architectures supported | x86_64-linux, aarch64-linux (since 0.9.0); agnos target builds clean (not a CI leg). Both bundles also compile for Windows/PE and Mach-O (x86 + arm64), where the opens return the null handle — re-verified at 1.2.7 (not CI legs); the PE smoke build is warning-free since 1.3.0 |
 
 ## Test / Bench Counts
 
 | Metric | Value |
 |--------|-------|
-| CPU test assertions | **928** on x86_64 and on aarch64 (qemu-user) at 1.2.11 (unchanged since 1.2.10), plus **4** in `tests/tcyr/vani_raw_include.tcyr` (since 1.2.9 — compiles `dist/vani.cyr` alone). Since 1.2.10 the named-FIFO tests run on aarch64 too (stdlib `sys_mknodat`); 1.2.7–1.2.9 counted them as 2 SKIPs there (907 + 2 skipped at 1.2.9). History: 259 at 1.1.4, 775 at 1.2.0, 778 at 1.2.1, 893 at 1.2.2, 909 at 1.2.7, 918 at 1.2.8. **The exit status gates CI since 1.2.6** — through 1.2.5 `main()` discarded the failure count, so no assertion could fail CI. Reference coverage **100%** — 109/109 fns, 8/8 files (re-checked at 1.2.6), up from 36/108 and 5/8 at 1.1.4. All 140 `src` functions are genuinely *called* from tests, not merely mentioned (`cyrius coverage` counts a mention). Every 1.2.0 repair ships a regression assertion, and the load-bearing ones were validated with negative controls (see CHANGELOG) |
+| CPU test assertions | **945** on x86_64 and on aarch64 (qemu-user) at 1.3.0 (928 at 1.2.10 – 1.2.11; +17 in `test_predicates_are_bool`, which also stops the file compiling if a predicate goes back to `: i64`), plus **4** in `tests/tcyr/vani_raw_include.tcyr` (since 1.2.9 — compiles `dist/vani.cyr` alone). Since 1.2.10 the named-FIFO tests run on aarch64 too (stdlib `sys_mknodat`); 1.2.7–1.2.9 counted them as 2 SKIPs there (907 + 2 skipped at 1.2.9). History: 259 at 1.1.4, 775 at 1.2.0, 778 at 1.2.1, 893 at 1.2.2, 909 at 1.2.7, 918 at 1.2.8. **The exit status gates CI since 1.2.6** — through 1.2.5 `main()` discarded the failure count, so no assertion could fail CI. Reference coverage **100%** — 109/109 fns, 8/8 files (re-checked at 1.2.6), up from 36/108 and 5/8 at 1.1.4. All 140 `src` functions are genuinely *called* from tests, not merely mentioned (`cyrius coverage` counts a mention). Every 1.2.0 repair ships a regression assertion, and the load-bearing ones were validated with negative controls (see CHANGELOG) |
 | CPU benchmarks | 13 (format / ring / hwp / negotiate paths) |
 | Real-HW programs | 9 (`smoke`, `probe`, `play_tone`, `caps`, `throughput`, `mixer_test`, `latency_test`, `devices`, `busy_open`) plus `vanitone` (agnos bring-up) — 10 build targets, all clean. `busy_open` added at 1.2.6 |
-| Bench history baseline | commit `e031c0d` (2026-04-30 v0.1.0); latest row 2026-08-20 (v1.2.1). **Read cross-row comparisons with care** — the file has no column for measurement session, and the 1.2.1 row was taken on a machine running ~8% slower than the 1.2.0 row: `ring_200ms_playback` reads 91.6 µs vs 84.8 µs on *byte-identical* code. The sound method is a same-session A/B against the previous tag, which for 1.2.1 showed the new range guards cost nothing measurable (`hwp_mask_set_value` 21 vs 21 ns, `hwp_init_any` 1,030 vs 1,008-1,042, `hwp_interval_set_exact` +1 ns). |
+| Bench history baseline | commit `e031c0d` (2026-04-30 v0.1.0); latest row 2026-12-06 (v1.3.0, measured on the tree over `d2ab2e7`; same-session A/B against 1.2.11 flat on all 13). Previous row 2026-08-20 (v1.2.1). **Read cross-row comparisons with care** — the file has no column for measurement session, and the 1.2.1 row was taken on a machine running ~8% slower than the 1.2.0 row: `ring_200ms_playback` reads 91.6 µs vs 84.8 µs on *byte-identical* code. The sound method is a same-session A/B against the previous tag, which for 1.2.1 showed the new range guards cost nothing measurable (`hwp_mask_set_value` 21 vs 21 ns, `hwp_init_any` 1,030 vs 1,008-1,042, `hwp_interval_set_exact` +1 ns). |
 
 ## Build Artifacts
 
 | Artifact | Size | Notes |
 |----------|------|-------|
-| `dist/vani.cyr` (full profile) | 117,337 B (v1.2.11) | Full consumer-facing bundle: **109** public symbols. +377 B over 1.2.10 (116,960 B): the `_audio_ioctl` Windows arm and its comment (the 6.7.9 distlib alone changed only the version stamp). At 1.2.10: +1,051 B over 1.2.9 (115,909 B): the 1.2.10 fixes and their comments, net of the five includes the requires block dropped (14 → 9). Was 83,005 B at 1.1.4. |
-| `dist/vani-core.cyr` (core profile) | 51,521 B (v1.2.11) | Playback-only single-module bundle from `src/alsa.cyr`: **25** `audio_*` symbols. +377 B over 1.2.10 (51,144 B): the `_audio_ioctl` Windows arm. At 1.2.10: +217 B over 1.2.9 (50,927 B): the `O_CLOEXEC` open and its comment. |
-| `build/vani_smoke` (DCE) | **132,320 B** (v1.2.11, cyrius 6.7.9) | x86_64 ELF link-check binary. 132,704 B at 1.2.10 (cyrius 6.7.5); 118,688 B at 1.2.8 (cyrius 6.6.6); 1.2.7 was 118,648 B; 1.2.6 was 118,464 B on cyrius 6.6.2; the drop from 1.2.2's 515,432 B (cyrius 6.5.32) is the toolchain, not vani. |
-| `build/vani_smoke-aarch64` | **680,976 B** (v1.2.11, cyrius 6.7.9) | aarch64 ELF link-check binary — valid stripped ARM aarch64 ELF. 681,368 B at 1.2.10 (cyrius 6.7.5); 876,256 B at 1.2.8 (cyrius 6.6.6); 876,208 B at 1.2.7; 810,520 B at 1.2.6 (cyrius 6.6.2); 744,536 B at 1.2.0 (cyrius 6.5.32). The 1.2.11 test suite runs as an aarch64 build under qemu-user: 928/928, no skips. |
-| `build/vani_smoke-agnos` | **131,824 B** (v1.2.11, cyrius 6.7.9) | agnos target (`--agnos`, not a CI leg). 132,168 B at 1.2.10 (cyrius 6.7.5); 117,800 B at 1.2.8 (cyrius 6.6.6). Was 494,032 B at 1.2.0 (cyrius 6.5.32). |
-| `dist/vani.deps` / `dist/vani-core.deps` | 9 / 3 stdlib leaves | Since 1.2.9 (cyrius 6.6.18) a sidecar is exactly what the compile-verify fixpoint proves the bundle needs: full = `syscalls yukti alloc string sakshi result patra io freelist` at 1.2.10 (14 at 1.2.9 — `str chrono fs hashmap process` dropped once the refolded yukti / patra carried their own requires blocks; 21 through 1.2.8, the whole `[deps] stdlib` unioned in); core = `syscalls alloc string`. Each bundle's `# Requires` block includes the same leaves; CI compiles `tests/tcyr/vani_raw_include.tcyr` against `dist/vani.cyr` outside the repo. Words in `src/alsa.cyr` comments could inflate the core sidecar under the pre-6.6.18 distlib — [`architecture/002`](../architecture/002-distlib-deps-counts-comment-words.md). |
-| All 10 programs | 480-535 KB | `smoke`, `probe`, `play_tone`, `caps`, `throughput`, `mixer_test`, `latency_test`, `devices`, `busy_open`, `vanitone` — all build with **zero warnings** since 1.2.8. Through 1.2.7 each carried three `vani_drain` / `vani_drop` / `vani_state` mixed-return warnings, which 1.2.4 had filed as intended; they were a defect (a SETUP device read as `Err`), fixed at 1.2.8, and CI's **No mixed-return fns** step now fails on any. |
+| `dist/vani.cyr` (full profile) | 117,800 B (v1.3.0) | Full consumer-facing bundle: **109** public symbols. +463 B over 1.2.11 (117,337 B): the predicate comments, net of the three includes the requires block dropped (9 → 6). At 1.2.11: +377 B over 1.2.10 (116,960 B): the `_audio_ioctl` Windows arm and its comment (the 6.7.9 distlib alone changed only the version stamp). At 1.2.10: +1,051 B over 1.2.9 (115,909 B): the 1.2.10 fixes and their comments, net of the five includes the requires block dropped (14 → 9). Was 83,005 B at 1.1.4. |
+| `dist/vani-core.cyr` (core profile) | 51,734 B (v1.3.0) | Playback-only single-module bundle from `src/alsa.cyr`: **25** `audio_*` symbols. +213 B over 1.2.11 (51,521 B): the four `alsa.cyr` predicates. At 1.2.11: +377 B over 1.2.10 (51,144 B): the `_audio_ioctl` Windows arm. At 1.2.10: +217 B over 1.2.9 (50,927 B): the `O_CLOEXEC` open and its comment. |
+| `build/vani_smoke` (DCE) | **72,680 B** (v1.3.0, cyrius 6.7.18) | x86_64 ELF link-check binary — the same with 1.2.11's source on 6.7.18, so the drop is the toolchain. 132,320 B at 1.2.11 (cyrius 6.7.9); 132,704 B at 1.2.10 (cyrius 6.7.5); 118,688 B at 1.2.8 (cyrius 6.6.6); 1.2.7 was 118,648 B; 1.2.6 was 118,464 B on cyrius 6.6.2; the drop from 1.2.2's 515,432 B (cyrius 6.5.32) is the toolchain, not vani. |
+| `build/vani_smoke-aarch64` | **686,880 B** (v1.3.0, cyrius 6.7.18) | aarch64 ELF link-check binary — valid stripped ARM aarch64 ELF. 680,976 B at 1.2.11 (cyrius 6.7.9); 681,368 B at 1.2.10 (cyrius 6.7.5); 876,256 B at 1.2.8 (cyrius 6.6.6); 876,208 B at 1.2.7; 810,520 B at 1.2.6 (cyrius 6.6.2); 744,536 B at 1.2.0 (cyrius 6.5.32). The 1.3.0 test suite runs as an aarch64 build under qemu-user: 945/945, no skips. |
+| `build/vani_smoke-agnos` | **72,240 B** (v1.3.0, cyrius 6.7.18) | agnos target (`--agnos`, not a CI leg). 131,824 B at 1.2.11 (cyrius 6.7.9); 132,168 B at 1.2.10 (cyrius 6.7.5); 117,800 B at 1.2.8 (cyrius 6.6.6). Was 494,032 B at 1.2.0 (cyrius 6.5.32). |
+| `dist/vani.deps` / `dist/vani-core.deps` | 6 / 3 stdlib leaves | Since 1.2.9 (cyrius 6.6.18) a sidecar is exactly what the compile-verify fixpoint proves the bundle needs: full = `syscalls yukti alloc string sakshi result` at 1.3.0 (9 at 1.2.10 – 1.2.11 — `patra io freelist` dropped once yukti 2.3.18 brought them in itself, which is also why the full bundle needs cyrius ≥ 6.7.16 when included alone; 14 at 1.2.9 — `str chrono fs hashmap process` dropped once the refolded yukti / patra carried their own requires blocks; 21 through 1.2.8, the whole `[deps] stdlib` unioned in); core = `syscalls alloc string`. Each bundle's `# Requires` block includes the same leaves; CI compiles `tests/tcyr/vani_raw_include.tcyr` against `dist/vani.cyr` outside the repo. Words in `src/alsa.cyr` comments could inflate the core sidecar under the pre-6.6.18 distlib — [`architecture/002`](../architecture/002-distlib-deps-counts-comment-words.md). |
+| All 10 programs | 534-565 KB (no DCE, cyrius 6.7.18) | `smoke`, `probe`, `play_tone`, `caps`, `throughput`, `mixer_test`, `latency_test`, `devices`, `busy_open`, `vanitone` — all build with **zero warnings** since 1.2.8. Through 1.2.7 each carried three `vani_drain` / `vani_drop` / `vani_state` mixed-return warnings, which 1.2.4 had filed as intended; they were a defect (a SETUP device read as `Err`), fixed at 1.2.8, and CI's **No mixed-return fns** step now fails on any. |
 
 ## Toolchain / CI Notes
 
@@ -84,14 +85,20 @@
 
 ## Downstream Consumers
 
-> **No vendoring consumer has 1.2.6 yet.** doom, polyomino and bb
-> carry vani 1.2.5 and mishran 1.2.2, so none has the busy-PCM open fix.
-> They vendor `dist/vani-core.cyr` by copy, so picking it up is a
-> deliberate re-vendor on their side, not something a vani release
-> pushes. Verified at 1.2.6 on scratch copies: all four **build** with the
-> 1.2.6 core swapped in, and polyomino (277), doom (376) and bb (253) pass
-> their suites; mishran has no `.tcyr` files. Once polyomino re-vendors,
-> its `audio_probe_playback` workaround can go.
+> **Vendored copies (checked 2026-12-06):** doom, polyomino and bb carry
+> vani **1.2.10** (`vendor/vani-core.cyr`) on cyrius 6.7.18; mishran
+> carries **1.2.2** on cyrius **6.6.2** — still without the 1.2.6
+> busy-PCM open fix, and below the 1.3.0 core bundle's toolchain floor
+> (6.7.3), so it must move its pin before it re-vendors. dhvani declares
+> `[deps.vani]` at tag 1.2.10. They pick up a release by a deliberate
+> re-vendor or tag bump on their side, not by anything a vani release
+> pushes. Verified at 1.3.0 on scratch copies with the new bundles
+> swapped in: doom (427 + 33 + 6), polyomino (340 + 2) and bb (382 + 1)
+> pass exactly as with 1.2.10 at the same binary sizes; dhvani builds
+> through a `[deps.vani]` local override at the same 10,032,160 B and its
+> 83 test files pass, output identical to 1.2.10's; mishran
+> does not compile the core bundle (`bool`). The release versions in the
+> table below are as last recorded, not re-checked.
 >
 > v1.0.0 froze the **full `vani_*` surface** under SemVer. The full
 > ring/capture/playback/device/format surface is live-consumer
@@ -115,6 +122,7 @@
 
 | Tag | Date | Highlights |
 |-----|------|------------|
+| `1.3.0` | 2026-12-06 | **Minor — the `: bool` predicates; pin `6.7.9` → `6.7.18`.** `vani_ring_is_empty` / `_is_full`, `vani_observability_is_enabled`, `vani_err_is_recoverable`, `vani_format_is_supported`, `audio_is_running` and three private `_hwp_*` predicates return `bool` (same 0 / 1 word; ABI unchanged); two mixer if-expressions. `lib/` + lock re-vendored (yukti 2.3.18, patra 1.16.6, sakshi 2.5.10); `dist/vani.deps` 9 → 6; PE builds warning-free. **Bundle toolchain floor**: core ≥ 6.7.3, full ≥ 6.7.16. P(-1) audit: no CRIT / HIGH / MED; UAPI 132 rows, 0 mismatches; 133 CVEs mapped. 928 → **945** assertions. API unchanged (109 / 25). |
 | `1.2.11` | 2026-12-06 | **Patch — pin `6.7.5` → `6.7.9`, `lib/` + `cyrius.lock` re-vendored.** 45 rows, 28 hashes moved, `deps --verify` 45 / 0; folded leaves yukti 2.3.15 → 2.3.16, patra 1.15.2 → 1.16.0, sakshi 2.5.7 → 2.5.8. `_audio_ioctl` gains a `CYRIUS_TARGET_WIN` -ENOSYS arm (behaviour unchanged; the PE build stopped warning at it). `dist/` +377 B each, sidecars 9 / 3. PE smoke warnings 4 → 1 (left: yukti's raw ppoll #271, gone with the 6.7.10 refold). 928 assertions on x86_64 and qemu-aarch64. API unchanged (109 / 25). |
 | `1.2.10` | 2026-10-08 | **Patch — the cyrius W2 stdlib wave: pin `6.6.18` → `6.7.5`.** `vani_format_is_supported` answers 1 / 0 (it leaked `audio_can_set_params`' -1); `O_CLOEXEC` on the PCM and control opens (1.2.6 audit L-2); a clean 45-row `cyrius.lock` verified in CI (the committed one was a stale 112 rows while the docs said there was none); `clock_now_ns()` in the throughput / latency programs; the busy-PCM FIFO tests run on aarch64 via `sys_mknodat`. `dist/vani.deps` 14 → 9. 918 → **928** assertions (aarch64 907 + 2 skipped → 928). API unchanged (109 / 25). |
 | `1.2.9` | 2026-10-06 | **Patch — pin `6.6.6` → `6.6.18`, `dist/` regenerated.** Option-2 sidecars (`dist/vani.deps` 21 → 14: `fmt` / `vec` / `args` / `tagged` / `fnptr` / `atomic` / `sync` / `thread_local` dropped, `result` added) and a compile-verified `# Requires` block in both bundles, so `include "dist/vani.cyr"` alone compiles. New `tests/tcyr/vani_raw_include.tcyr` + an isolated CI raw-include step. No source change. API unchanged (109 / 25). |
@@ -144,14 +152,14 @@
 Vani depends on:
 
 ```
-cyrius (6.7.9)
+cyrius (6.7.18)
   └─ stdlib — syscalls / string / alloc / str / fmt / vec / io / fs /
              args / hashmap / tagged / fnptr / freelist / process /
-             chrono / sakshi (2.5.8) / yukti (2.3.16) / patra (1.16.0) /
+             chrono / sakshi (2.5.10) / yukti (2.3.18) / patra (1.16.6) /
              atomic / sync / thread_local
 ```
 
-Those 21 declared leaves resolve to **45 modules** on disk at 6.7.9 — the
+Those 21 declared leaves resolve to **45 modules** on disk at 6.7.18 — the
 45 rows of `cyrius.lock`; 40 at 1.1.4 (platform variants: `alloc_agnos` /
 `_macos` / `_windows`, `args_*`, `fs_win`, `process_*`, `sync_*`,
 `syscalls_*`, plus transitive modules such as `mmap` and `result`).

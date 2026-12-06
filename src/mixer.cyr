@@ -289,8 +289,7 @@ fn vani_mixer_set_mute(m, elem_name, muted): i64 {
         return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
           "ELEM_INFO count exceeds value-union extent");
     }
-    var alsa_value = 1;
-    if (muted == 1) { alsa_value = 0; }
+    var alsa_value = if (muted == 1) { 0 } else { 1 };
 
     var val[1224];
     memset(&val, 0, CTL_ELEM_VALUE_SIZE);
@@ -334,8 +333,7 @@ fn vani_mixer_get_mute(m, elem_name): i64 {
         return vani_err_result_msg(VANI_ERR_MIXER_ELEM, "ELEM_READ failed");
     }
     var alsa_value = load64(&val + CTL_ELEM_VALUE_INT_BASE);
-    var muted = 0;
-    if (alsa_value == 0) { muted = 1; }
+    var muted = if (alsa_value == 0) { 1 } else { 0 };
     return vani_ok(muted);
 }
 

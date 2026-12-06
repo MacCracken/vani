@@ -82,14 +82,14 @@ fn vani_ring_free(rb): i64 {
     return vani_ring_size(rb) - vani_ring_used(rb);
 }
 
-fn vani_ring_is_empty(rb): i64 {
-    if (vani_ring_used(rb) == 0) { return 1; }
-    return 0;
+# The two ring predicates are `: bool` since 1.3.0 (were `: i64`
+# answering 1 / 0 — the same word, so integer callers are unaffected).
+fn vani_ring_is_empty(rb): bool {
+    return vani_ring_used(rb) == 0;
 }
 
-fn vani_ring_is_full(rb): i64 {
-    if (vani_ring_used(rb) == vani_ring_size(rb)) { return 1; }
-    return 0;
+fn vani_ring_is_full(rb): bool {
+    return vani_ring_used(rb) == vani_ring_size(rb);
 }
 
 fn vani_ring_reset(rb): i64 {

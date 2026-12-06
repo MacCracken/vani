@@ -2734,6 +2734,70 @@ fn test_ctl_open_is_cloexec() {
     return 0;
 }
 
+# ================================================================
+# 1.3.0 — the predicates are `: bool`
+# ================================================================
+# Each answer is bound into a `: bool` variable. cyrius (>= 6.7.3)
+# refuses to initialise a bool from a value that is not one, and a call
+# to an `: i64` fn is not one, so this file stops COMPILING if any of
+# these predicates goes back to `: i64` (checked by reverting one). The
+# asserts then pin both answers of each.
+fn test_predicates_are_bool() {
+    var rb = vani_ring_new(8);
+    var empty: bool = vani_ring_is_empty(rb);
+    var full: bool = vani_ring_is_full(rb);
+    assert(empty, "new ring is_empty → true");
+    assert(!full, "new ring is_full → false");
+    var src[8];
+    memset(&src, 7, 8);
+    vani_ring_write(rb, &src, 8);
+    empty = vani_ring_is_empty(rb);
+    full = vani_ring_is_full(rb);
+    assert(!empty, "filled ring is_empty → false");
+    assert(full, "filled ring is_full → true");
+
+    vani_observability_enable();
+    var on: bool = vani_observability_is_enabled();
+    vani_observability_disable();
+    var off: bool = vani_observability_is_enabled();
+    assert(on, "observability on → true");
+    assert(!off, "observability off → false");
+
+    var rec: bool = vani_err_is_recoverable(VANI_ERR_UNDERRUN);
+    var fatal: bool = vani_err_is_recoverable(VANI_ERR_DRAIN);
+    assert(rec, "UNDERRUN is recoverable");
+    assert(!fatal, "DRAIN is not recoverable");
+
+    var sup: bool = vani_format_is_supported(_test_bad_fd_device(), vani_format_default());
+    assert(!sup, "is_supported on a dead fd → false");
+    var none: bool = vani_format_is_supported(0, vani_format_default());
+    assert(!none, "is_supported on a null device → false");
+
+    var running: bool = audio_is_running(0);
+    assert(!running, "audio_is_running(null) → false");
+
+    var hwp = alloc(HWP_SIZE);
+    _hwp_init_any(hwp);
+    var bit: bool = _hwp_mask_has_bit(hwp, 1, SND_PCM_FORMAT_S16_LE);
+    var past: bool = _hwp_mask_has_bit(hwp, 1, 256);
+    assert(bit, "init_any mask has S16_LE → true");
+    assert(!past, "bit 256 → false");
+
+    var iv[608];
+    memset(&iv, 0, HWP_SIZE);
+    _mk_interval(&iv, 3, 44100, 48000, SND_INTERVAL_EMPTY);
+    var is_empty: bool = _hwp_interval_is_empty(&iv, 3);
+    _mk_interval(&iv, 3, 44100, 48000, SND_INTERVAL_INTEGER);
+    var not_empty: bool = _hwp_interval_is_empty(&iv, 3);
+    assert(is_empty, "EMPTY flag → true");
+    assert(!not_empty, "INTEGER flag → false");
+    var inside: bool = _hwp_interval_contains(&iv, 3, 44100);
+    var outside: bool = _hwp_interval_contains(&iv, 3, 96000);
+    assert(inside, "44100 in [44100, 48000] → true");
+    assert(!outside, "96000 in [44100, 48000] → false");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("error");
@@ -2948,6 +3012,9 @@ fn main() {
     test_open_pcm_fails_at_once_when_busy();
     test_open_pcm_returns_blocking_fd();
     test_ctl_open_is_cloexec();
+
+    test_group("1.3.0 bool predicates");
+    test_predicates_are_bool();
 
     # The exit status is the verdict `cyrius test` and CI read. Through
     # 1.2.5 it was always 0: the failure count went unused. 1 on any

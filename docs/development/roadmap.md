@@ -2,7 +2,8 @@
 
 Forward-looking only. `CHANGELOG.md` is the authoritative record of
 completed work — don't duplicate it here. Latest audit at
-`docs/audit/2026-09-27-v1.2.6-audit.md` (priors:
+`docs/audit/2026-12-06-v1.3.0-audit.md` (priors:
+`docs/audit/2026-09-27-v1.2.6-audit.md`,
 `docs/audit/2026-08-20-v1.2.2-audit.md`,
 `docs/audit/2026-08-20-v1.2.1-audit.md`,
 `docs/audit/2026-08-20-v1.2.0-audit.md`,
@@ -47,20 +48,14 @@ completed work — don't duplicate it here. Latest audit at
 (1.2.6 audit L-2, which held it for its own decision; the cyrius W2
 stdlib-wave plan placed it in 1.2.10). See CHANGELOG [1.2.10].
 
-## Next minor — 1.3.0
+## Next minor
 
-Public-surface changes the 6.7.x toolchain allows, held for a minor because
-each changes a public declaration (ADR 0002 freezes the `vani_*` surface):
-
-- [ ] **`: bool` predicates.** `vani_ring_is_empty`, `vani_ring_is_full`,
-      `vani_observability_is_enabled`, `vani_err_is_recoverable`,
-      `vani_format_is_supported` and `audio_is_running` (and the private
-      `_hwp_mask_has_bit` / `_hwp_interval_is_empty`) answer 1 / 0 today.
-      `audio_can_set_params` is not one: it keeps its 1 / 0 / negative
-      contract. Refresh both API snapshots in the same release.
-- [ ] **if-expressions** (cyrius 6.7.4) where a two-arm `var x = a; if (c)
-      { x = b; }` is clearer as one expression — optional, by taste, never a
-      sweep for its own sake.
+*Nothing scheduled.* The 1.3.0 section closed at 1.3.0: the nine predicates
+return `: bool` (the API snapshots record name and arity only, so neither
+changed), and the two mixer sites took if-expressions; the remaining
+candidate shape (`vani_play_from_ring`'s clamp pair) was left as is. That
+release raised the bundles' toolchain floor (core ≥ cyrius 6.7.3, full
+≥ 6.7.16) — see CHANGELOG [1.3.0] and `docs/development/state.md`.
 
 ## Declined
 
