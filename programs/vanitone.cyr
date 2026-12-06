@@ -4,8 +4,9 @@
 # set_params → write a synthesized tone → drain → close, through the
 # `audio_*` PCM shim in src/alsa.cyr (the `[lib.core]` / dist/vani-core
 # profile — NO yukti enumerator, NO vani_* Result wrapper). This is the
-# path a real consumer like cyrius-doom takes, and the one that builds
-# `--agnos` (the full vani_* API pulls yukti, which isn't agnos-ported).
+# path a real consumer like cyrius-doom takes. (The full vani_* API has
+# built and run on agnos too since 0.9.9; this header said otherwise
+# through 1.3.0.)
 #
 # Synthesis is INTEGER-only (a phase-accumulated square wave) so it runs
 # on agnos ring-3 TODAY — no f64/SSE, which would #UD until the kernel
@@ -14,10 +15,17 @@
 #
 # Build:  cyrius build programs/vanitone.cyr build/vanitone --agnos
 #         cyrius build programs/vanitone.cyr build/vanitone           (host)
+#
+# The host build opens card VT_CARD device VT_DEVICE — 1 / 0, the
+# documented dev box, like every other program (through 1.3.0 it opened
+# a literal card 0 device 0 — pcmC0D0p, which does not exist there).
+# agnos ignores both.
 
 include "src/alsa.cyr"
 
 enum VtCfg {
+    VT_CARD     = 1;
+    VT_DEVICE   = 0;
     VT_RATE     = 48000;
     VT_FREQ     = 440;
     VT_DUR_MS   = 1500;
@@ -58,13 +66,16 @@ fn main(): i64 {
     alloc_init();
     _puts("vanitone: 440 Hz square, 1.5 s, 48k/16/2 via vani-core\n");
 
-    var dev = audio_open_playback(0, 0);
+    var dev = audio_open_playback(VT_CARD, VT_DEVICE);
     if (dev == 0) { _puts("open: FAIL\n"); return 1; }
 
     var cr = audio_set_params(dev, VT_RATE, VT_CHANNELS, VT_BITS);
     if (cr < 0) { _puts("config: FAIL\n"); audio_close(dev); return 1; }
 
-    audio_prepare(dev);   # no-op on agnos; real transition on ALSA
+    # A no-op on agnos; the real SETUP → PREPARED transition on ALSA,
+    # whose failure surfaced as a misleading "write: SHORT" through
+    # 1.3.0, when the result was ignored.
+    if (audio_prepare(dev) < 0) { _puts("prepare: FAIL\n"); audio_close(dev); return 1; }
 
     var frames = (VT_RATE * VT_DUR_MS) / 1000;   # 72000
     var buf = alloc(frames * VT_BPF);
@@ -72,8 +83,8 @@ fn main(): i64 {
 
     # audio_write is kernel-paced/blocking but may short-write — loop
     # until every frame is accepted (the WRITEI contract on both targets).
-    # CLAUDE.md hard rule: `break` is unreliable in a while loop that
-    # declares `var` — use a flag + `continue`. This loop declared
+    # CLAUDE.md rule: no `break` in a while loop that declares `var` —
+    # use a flag + `continue`. This loop declared
     # `var got` and broke out of it from v0.9.7 until 1.2.0: the one
     # place in vani's first-party source that violated the rule, and
     # cyrlint cannot see it, so CI never enforced it. No miscompilation
@@ -100,7 +111,9 @@ fn main(): i64 {
     if (w < frames) { _puts("write: SHORT\n"); audio_close(dev); return 1; }
 
     _puts("wrote frames; draining\n");
-    audio_drain(dev);
+    # A failed drain (-EIO on a DMA / IRQ stall, -ENODEV, -ESTRPIPE) can
+    # leave the tail unplayed; through 1.3.0 this printed PASS over it.
+    if (audio_drain(dev) < 0) { _puts("drain: FAIL\n"); audio_close(dev); return 1; }
     audio_close(dev);
     _puts("VANITONE PASS\n");
     return 0;

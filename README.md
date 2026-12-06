@@ -13,9 +13,9 @@
 - **Multi-device** — onboard, USB, HDMI output selection (via yukti)
 - **Non-blocking sink** — `audio_write_nb` / `audio_avail` for cooperative
   multi-process mixing (agnos; Linux delegates to the blocking write)
-- **Two distribution profiles** — the full `vani_*` surface, or a
-  playback-only `audio_*` core bundle for consumers that just need
-  open / write / drain / close
+- **Two distribution profiles** — the full `vani_*` surface, or the
+  raw `audio_*` core bundle (open / set_params / write / read / drain /
+  close) for consumers that need no more
 
 ## Design
 
@@ -63,7 +63,9 @@ src/
 
 ```
 yukti scans /dev/snd/ and /proc/asound/
-  → returns audio device descriptors (card, device, subdevice, capabilities)
+  → returns audio device descriptors (card, device, subdevice, direction,
+    names, hw_id) — no capabilities; vani asks the kernel for those
+    (vani_format_negotiate, HW_REFINE)
     → vani opens the device handle (vani_open_playback / vani_open_capture
       / vani_open_yukti)
       → vani configures the format via audio_set_params_fmt (src/alsa.cyr)

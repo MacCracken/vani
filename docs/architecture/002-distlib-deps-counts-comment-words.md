@@ -1,5 +1,16 @@
 # 002 — `cyrius distlib` counts words in comments when it writes a profile's `.deps`
 
+> **Resolved upstream — kept as history (1.3.1).** The effect lasted
+> through the cyrius 6.6.8 distlib (measured: 6.6.6 and 6.6.8 still
+> inflated the core sidecar; 6.6.9 did not). Since 6.6.18 the sidecar is
+> compile-verified, and words in `src/alsa.cyr` comments no longer move
+> `dist/vani-core.deps` off syscalls / alloc / string (re-checked on the
+> 6.7.18 pin at 1.3.1). Code still does when it needs another leaf on
+> some target: `O_WRONLY` / `O_RDONLY` outside a Linux-only arm add `io`
+> (agnos defines them only in lib/io.cyr), which is why the access modes
+> in `_audio_open_dir` stay literals. The constraint below on
+> `src/alsa.cyr` comments is lifted.
+
 The `.deps` sidecar next to each bundle lists the stdlib modules a
 consumer's `cyrius deps` must pull in. For a **profile** bundle
 (`[lib.<profile>]` — vani's `core`), `cyrius distlib` starts from the

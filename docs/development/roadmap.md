@@ -2,7 +2,8 @@
 
 Forward-looking only. `CHANGELOG.md` is the authoritative record of
 completed work — don't duplicate it here. Latest audit at
-`docs/audit/2026-12-06-v1.3.0-audit.md` (priors:
+`docs/audit/2026-12-06-v1.3.1-audit.md` (priors:
+`docs/audit/2026-12-06-v1.3.0-audit.md`,
 `docs/audit/2026-09-27-v1.2.6-audit.md`,
 `docs/audit/2026-08-20-v1.2.2-audit.md`,
 `docs/audit/2026-08-20-v1.2.1-audit.md`,
@@ -21,20 +22,22 @@ completed work — don't duplicate it here. Latest audit at
 
 ## Open — P2
 
-- [ ] **The prepare→retry sequence is still untested.** 1.2.2 made the recovery
-      *decision* a pure function and covered it exhaustively; nothing proves the
-      ioctls it calls for are issued in the right order, or that the retry happens
-      exactly once. Narrower than the original gap, but real.
-      [ADR 0004](../adr/0004-recovery-policy-seam.md) states the condition for
-      revisiting: if recovery gains retry budgets, backoff, or per-direction
-      policy, the sequence stops being reviewable at a glance and a mockable
-      indirection becomes worth its cost.
-- [ ] **`vani_format_negotiate` does not re-refine jointly.** Each dimension is
-      now clamped correctly against its own interval (1.2.2 fixed the open/empty
-      flags), but nothing re-runs `HW_REFINE` with the chosen rate + channels +
-      format together, so a combination whose parts are individually legal can
-      still be rejected by `HW_PARAMS`. Needs a second ioctl round-trip, which
-      cannot be verified without hardware — deliberately not added blind.
+- [x] ~~**The prepare→retry sequence is still untested.**~~ **Closed at 1.3.1**:
+      `tests/tcyr/vani_fake_kernel.tcyr` redefines `_audio_ioctl` after
+      including vani and runs the real transport against a scripted kernel —
+      one reissue then re-classification, prepare-and-retry-once, the
+      DISCONNECTED probe, the resume decision, the over-cap clamp, the ring
+      wrappers. No indirection in the library (see the
+      [ADR 0004](../adr/0004-recovery-policy-seam.md) addendum).
+- [x] ~~**`vani_format_negotiate` does not re-refine jointly.**~~ **Closed at
+      1.3.1** (R1-04, R2-02): the premise that each dimension was "clamped
+      correctly against its own interval" was false — a refined interval is a
+      hull (rate lists, step-2 channel rules), so negotiate returned `Ok(88200)`
+      / `Ok(3 channels)` for formats `HW_PARAMS` refuses. Negotiate now
+      HW_REFINEs the exact box and walks to the nearest accepted channel count
+      and rate. Verified against a model of the kernel rules and on fd -1, **not
+      on hardware** — the walk's first real-device run belongs to the hardware
+      item below.
 - [ ] **No real-hardware verification anywhere in the 1.2.x line.** See
       [Hardware coverage](#hardware-coverage-hw-gated) — this is the largest
       open gap in the project. *Partly closed 2026-09-26:* with an ACL on
@@ -50,12 +53,29 @@ stdlib-wave plan placed it in 1.2.10). See CHANGELOG [1.2.10].
 
 ## Next minor
 
-*Nothing scheduled.* The 1.3.0 section closed at 1.3.0: the nine predicates
-return `: bool` (the API snapshots record name and arity only, so neither
-changed), and the two mixer sites took if-expressions; the remaining
-candidate shape (`vani_play_from_ring`'s clamp pair) was left as is. That
-release raised the bundles' toolchain floor (core ≥ cyrius 6.7.3, full
-≥ 6.7.16) — see CHANGELOG [1.3.0] and `docs/development/state.md`.
+Carried out of the 1.3.1 sweep ([audit](../audit/2026-12-06-v1.3.1-audit.md))
+because each changes a default or adds API, which ADR 0002 places in a minor:
+
+- [ ] **A non-minimal default period for `vani_configure`** (R1-13). With period
+      and buffer left "any", HW_PARAMS settles them by a fixed rule — the
+      smallest period, then the largest buffer: on the dev box's HDA a 32-frame
+      (0.67 ms) period, ~1500 writer wakeups a second. A PERIOD_TIME floor alone
+      is wrong (the buffer still maximises: 480 × 32 frames, 320 ms of drain), so
+      the change constrains both, and needs a hardware measurement first.
+      Reading back the chosen period / buffer for the caller adds API.
+- [ ] **Id-based mixer calls** (R1-57). The value calls reach index 0 of a MIXER
+      element only; listed entries with index > 0 (a second ADC, HDMI IEC958
+      switches) or on another interface are unreachable. Additive variants that
+      take a list entry (or a numid) close it; 1.3.1 documented the limit and
+      added the private `_vani_mixer_list_addressable`.
+- [ ] **`: Result` return annotations** (R1-68). `cyrius header` refuses the 28
+      Result-returning fns declared `: i64`. Annotation-only and byte-identical,
+      but with `: Result` declared the compiler stops catching a body that
+      returns a raw value at a two-value bind — decide whether that trade is
+      worth `cyrius header` support.
+
+The 1.3.0 section closed at 1.3.0 (nine `: bool` predicates, two mixer
+if-expressions, the bundles' toolchain floor raised — see CHANGELOG [1.3.0]).
 
 ## Declined
 
@@ -74,6 +94,21 @@ P(-1) sweep and argued against on the merits:
 - Deleting the seven now-redundant ioctl sub-assertions. They name the drifting
   field in the failure message ("HW_PARAMS=608 (got 352…)"), which the
   full-equality assertions cannot.
+
+Declined in the 1.3.1 sweep (the verifiers' arguments are in the
+[audit](../audit/2026-12-06-v1.3.1-audit.md)):
+
+- **Range-checking card / device on agnos** (R1-34, contested). agnos has one
+  output and documents both numbers as ignored; a 0..99 check imports a
+  Linux path-encoding limit and still routes cards 1..99 to the same stream.
+- **Classing `BUFFER_FULL` / `BUFFER_EMPTY` as recoverable** (R1-25). A caller
+  that retries while an error is "recoverable" would spin on a full ring
+  without draining it; 1.3.1 rewrote the predicate's comment instead
+  (`false` = no device-side recovery, not "handle dead").
+- **Auto-preparing a stream in SETUP inside `vani_play` / `vani_record`**
+  (R5-02). A `vani_drop` from a control thread must stop a writer blocked in
+  WRITEI, not be silently undone by its retry; alsa-lib's `snd_pcm_recover`
+  hands that case back too. Documented on `vani_drain` / `vani_drop` instead.
 
 ## Completed work
 

@@ -2,7 +2,7 @@
 # vani — audio device I/O for the Cyrius ecosystem
 #
 # Provides: typed VaniErr error model, sample format helpers, ring
-# buffer for jitter resilience, VaniDevice handle (wraps stdlib
+# buffer for jitter resilience, VaniDevice handle (wraps vani's own
 # src/alsa.cyr), playback / capture loops with XRUN recovery, mixer
 # control device.
 #
@@ -16,6 +16,10 @@
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/alloc.cyr"
+# freelist: the device transfer scratch has a lifetime (grown, released
+# at vani_close), so it comes from fl_alloc, not the bump allocator
+# (1.3.1). yukti's patra already pulled it in transitively.
+include "lib/freelist.cyr"
 include "lib/str.cyr"
 include "lib/fmt.cyr"
 include "lib/vec.cyr"

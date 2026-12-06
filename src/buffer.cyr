@@ -64,11 +64,35 @@ fn vani_ring_new(capacity): i64 {
     return rb;
 }
 
-fn vani_ring_buf(rb): i64 { return load64(rb); }
-fn vani_ring_size(rb): i64 { return load64(rb + 8); }
-fn vani_ring_mask(rb): i64 { return load64(rb + 16); }
-fn vani_ring_wpos(rb): i64 { return load64(rb + 24); }
-fn vani_ring_rpos(rb): i64 { return load64(rb + 32); }
+# Null ring (1.3.1). vani_ring_new answers 0 on failure, so a 0 ring
+# reads as empty with no capacity instead of faulting: the five
+# accessors, used and free answer 0; write / read / _vani_ring_peek /
+# _vani_ring_advance move nothing; reset is a no-op; and is_empty and
+# is_full are BOTH true (nothing to read, no room to write), so a
+# fill-until-full or drain-until-empty loop ends. A caller that loops
+# until a write makes progress must still check vani_ring_new's result.
+# Through 1.3.0 the first call on a 0 ring was a SIGSEGV — the 1.2.0
+# null-handle rule (H-6) had never been applied to this module.
+fn vani_ring_buf(rb): i64 {
+    if (rb == 0) { return 0; }
+    return load64(rb);
+}
+fn vani_ring_size(rb): i64 {
+    if (rb == 0) { return 0; }
+    return load64(rb + 8);
+}
+fn vani_ring_mask(rb): i64 {
+    if (rb == 0) { return 0; }
+    return load64(rb + 16);
+}
+fn vani_ring_wpos(rb): i64 {
+    if (rb == 0) { return 0; }
+    return load64(rb + 24);
+}
+fn vani_ring_rpos(rb): i64 {
+    if (rb == 0) { return 0; }
+    return load64(rb + 32);
+}
 
 # ================================================================
 # Occupancy queries
@@ -93,30 +117,63 @@ fn vani_ring_is_full(rb): bool {
 }
 
 fn vani_ring_reset(rb): i64 {
+    if (rb == 0) { return 0; }
     store64(rb + 24, 0);
     store64(rb + 32, 0);
     return 0;
 }
 
 # ================================================================
-# Write / read — byte-granular
+# Write / read
 # ================================================================
 # Both copy as many bytes as fit / are available and return the byte
 # count actually moved. Short reads/writes are normal — caller loops.
+#
+# A transfer touches at most two contiguous runs of the payload (up to
+# the end, then from the start), so each run is one _vani_ring_copy.
+# Through 1.3.0 every byte went through its own load8 / store8 and its
+# own `& mask` — about 2 ns a byte on the playback hot path, twice per
+# period. The fields are read once, directly, after one null check; the
+# accessor chain cost ~15 ns per call, which dominated small writes.
+# CHANGELOG [1.3.1] has the bench.
+#
+# n is clamped to the payload size as well as to used / free: those are
+# differences of two counters, and a racing reset or a corrupted header
+# must give in-bounds garbage, not a heap overflow.
 
-fn vani_ring_write(rb, src, n): i64 {
-    var avail = vani_ring_free(rb);
-    if (n > avail) { n = avail; }
-    if (n <= 0) { return 0; }
-    var buf = vani_ring_buf(rb);
-    var mask = vani_ring_mask(rb);
-    var wpos = vani_ring_wpos(rb);
+# Copy n bytes forward, 8 at a time, then the byte tail. Unaligned
+# 8-byte loads and stores are legal on x86_64 and on aarch64 Linux EL0.
+# Not overlap-safe for 0 < dst - src < 8: no ring transfer copies
+# between overlapping regions (the caller's buffer is never the ring's
+# own payload). Private.
+fn _vani_ring_copy(dst, src, n): i64 {
+    var words = n - (n & 7);
     var i = 0;
+    while (i < words) {
+        store64(dst + i, load64(src + i));
+        i = i + 8;
+    }
     while (i < n) {
-        var dst_off = (wpos + i) & mask;
-        store8(buf + dst_off, load8(src + i));
+        store8(dst + i, load8(src + i));
         i = i + 1;
     }
+    return n;
+}
+
+fn vani_ring_write(rb, src, n): i64 {
+    if (rb == 0) { return 0; }
+    var size = load64(rb + 8);
+    var wpos = load64(rb + 24);
+    var avail = size - (wpos - load64(rb + 32));
+    if (n > avail) { n = avail; }
+    if (n > size)  { n = size; }
+    if (n <= 0) { return 0; }
+    var buf = load64(rb);
+    var off = wpos & load64(rb + 16);
+    var first = size - off;
+    if (first > n) { first = n; }
+    _vani_ring_copy(buf + off, src, first);
+    if (first < n) { _vani_ring_copy(buf, src + first, n - first); }
     store64(rb + 24, wpos + n);
     return n;
 }
@@ -129,18 +186,19 @@ fn vani_ring_write(rb, src, n): i64 {
 # write or an XRUN after the read has already destroyed the remainder.
 # Added 1.2.0 for finding H-2. Private: not part of the frozen surface.
 fn _vani_ring_peek(rb, dst, n): i64 {
-    var avail = vani_ring_used(rb);
+    if (rb == 0) { return 0; }
+    var size = load64(rb + 8);
+    var rpos = load64(rb + 32);
+    var avail = load64(rb + 24) - rpos;
     if (n > avail) { n = avail; }
+    if (n > size)  { n = size; }
     if (n <= 0) { return 0; }
-    var buf = vani_ring_buf(rb);
-    var mask = vani_ring_mask(rb);
-    var rpos = vani_ring_rpos(rb);
-    var i = 0;
-    while (i < n) {
-        var src_off = (rpos + i) & mask;
-        store8(dst + i, load8(buf + src_off));
-        i = i + 1;
-    }
+    var buf = load64(rb);
+    var off = rpos & load64(rb + 16);
+    var first = size - off;
+    if (first > n) { first = n; }
+    _vani_ring_copy(dst, buf + off, first);
+    if (first < n) { _vani_ring_copy(dst + first, buf, n - first); }
     return n;
 }
 
@@ -156,18 +214,47 @@ fn _vani_ring_advance(rb, n): i64 {
 }
 
 fn vani_ring_read(rb, dst, n): i64 {
-    var avail = vani_ring_used(rb);
-    if (n > avail) { n = avail; }
+    var got = _vani_ring_peek(rb, dst, n);
+    if (got <= 0) { return 0; }
+    store64(rb + 32, load64(rb + 32) + got);
+    return got;
+}
+
+# ================================================================
+# In-place transfer runs (1.3.1) — private
+# ================================================================
+# The transfer paths hand the kernel ring memory directly when the bytes
+# they need lie in one contiguous run (see vani_play_from_ring). Each
+# helper returns the run's address, or 0 when there are not n bytes to
+# hand out or they wrap past the end of the payload — the caller then
+# goes through the device scratch as before.
+
+# The next n USED bytes, if contiguous. Consume them afterwards with
+# _vani_ring_advance, and only as many as were actually transferred.
+fn _vani_ring_read_ptr(rb, n): i64 {
     if (n <= 0) { return 0; }
-    var buf = vani_ring_buf(rb);
-    var mask = vani_ring_mask(rb);
-    var rpos = vani_ring_rpos(rb);
-    var i = 0;
-    while (i < n) {
-        var src_off = (rpos + i) & mask;
-        store8(dst + i, load8(buf + src_off));
-        i = i + 1;
-    }
-    store64(rb + 32, rpos + n);
+    if (n > vani_ring_used(rb)) { return 0; }
+    var off = vani_ring_rpos(rb) & vani_ring_mask(rb);
+    if (off + n > vani_ring_size(rb)) { return 0; }
+    return vani_ring_buf(rb) + off;
+}
+
+# The next n FREE bytes, if contiguous. Publish what was written into
+# them with _vani_ring_commit.
+fn _vani_ring_write_ptr(rb, n): i64 {
+    if (n <= 0) { return 0; }
+    if (n > vani_ring_free(rb)) { return 0; }
+    var off = vani_ring_wpos(rb) & vani_ring_mask(rb);
+    if (off + n > vani_ring_size(rb)) { return 0; }
+    return vani_ring_buf(rb) + off;
+}
+
+# Publish n bytes written in place at _vani_ring_write_ptr, clamped to
+# the free space so the used <= size invariant holds whatever n is.
+fn _vani_ring_commit(rb, n): i64 {
+    var room = vani_ring_free(rb);
+    if (n > room) { n = room; }
+    if (n <= 0) { return 0; }
+    store64(rb + 24, vani_ring_wpos(rb) + n);
     return n;
 }

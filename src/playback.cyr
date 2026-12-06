@@ -2,14 +2,16 @@
 # playback.cyr — PCM write path with XRUN recovery
 #
 # audio_write returns negative on error; the meaningful negative
-# values map to ALSA states (XRUN, suspended, disconnected). The
-# stdlib layer surfaces the raw return; vani classifies it and
-# auto-recovers when it can.
+# values map to ALSA states (XRUN, suspended, disconnected). The raw
+# layer (src/alsa.cyr) surfaces the kernel's return; vani classifies it
+# and auto-recovers when it can.
 #
 # Recovery policy:
 #   underrun (XRUN)  → re-prepare, retry once. Increment xrun_count.
-#   suspended        → try resume, fall back to prepare
+#   suspended        → try resume, fall back to prepare, retry once
 #   disconnected     → VANI_ERR_DISCONNECTED, no retry (device is gone)
+#   interrupted      → (-EINTR on a live stream) reissue once, then
+#                      classify that attempt like the first (1.3.1)
 #   anything else    → propagate as VaniErr
 
 # ================================================================
@@ -17,11 +19,26 @@
 # ================================================================
 # vani_play writes `frames` interleaved frames from `buf`. Returns a
 # Result of frames-actually-written (may be < frames on partial write).
+#
+# A playback handle only (1.3.1). The kernel moves frames in the
+# SUBSTREAM's own direction whatever the ioctl says — WRITEI and READI
+# share one case in snd_pcm_common_ioctl, and snd_pcm_xferi_frames_ioctl
+# branches on substream->stream — so through 1.3.0 vani_play on a capture
+# handle filled `buf` with microphone input and returned Ok(n). It now
+# answers VANI_ERR_DEVICE_INVALID before any ioctl (a 0-frame call is
+# still the Ok(0) no-op it always was).
+#
+# At most AUDIO_FRAMES_MAX frames go to the kernel per call (1.3.1); a
+# larger request is a short write, not the Err it was through 1.3.0.
 
 fn vani_play(d, buf, frames): i64 {
     if (d == 0)         { return vani_err_result(VANI_ERR_DEVICE_INVALID); }
     if (buf == 0)       { return vani_err_result(VANI_ERR_WRITE); }
     if (frames <= 0)    { return vani_ok(0); }
+    if (vani_direction(d) != VANI_PLAYBACK) {
+        return vani_err_result(VANI_ERR_DEVICE_INVALID);
+    }
+    frames = _vani_xfer_frames(frames);
     var h = vani_audio_handle(d);
     var written = audio_write(h, buf, frames);
     if (written >= 0) { return vani_ok(written); }
@@ -30,10 +47,23 @@ fn vani_play(d, buf, frames): i64 {
     # pure function tested exhaustively over every (result, state) pair
     # in tests/tcyr/vani.tcyr. What remains below is the transport: issue
     # the ioctls the decision calls for and retry once. Split at 1.2.2;
-    # see docs/adr/0004-recovery-policy-seam.md.
-    var st = audio_get_state(h);
+    # see docs/adr/0004-recovery-policy-seam.md. The state is read with
+    # _vani_state_probe, which reports an unplugged card as DISCONNECTED.
+    var st = _vani_state_probe(h);
     var act = _vani_recovery_for(written, st);
 
+    if (act == VANI_RECOVERY_REISSUE) {
+        # -EINTR before a frame moved: reissue ONCE, then classify the
+        # reissue as a first attempt, so an XRUN during the handler still
+        # re-prepares. Once, not until success: each reissue restarts the
+        # kernel's wait timeout, so a stalled device under a periodic
+        # signal would never return. A second -EINTR is VANI_ERR_WRITE.
+        written = audio_write(h, buf, frames);
+        if (written >= 0) { return vani_ok(written); }
+        st = _vani_state_probe(h);
+        act = _vani_recovery_for(written, st);
+        if (act == VANI_RECOVERY_REISSUE) { act = VANI_RECOVERY_FAIL; }
+    }
     if (act == VANI_RECOVERY_GONE) {
         # Device is gone — retrying would spin against a dead handle.
         return vani_err_result(VANI_ERR_DISCONNECTED);
@@ -72,28 +102,47 @@ fn vani_play_from_ring(d, rb): i64 {
     if (rb == 0) { return vani_err_result(VANI_ERR_WRITE); }
     var fmt = vani_format_get(d);
     if (fmt == 0) { return vani_err_result(VANI_ERR_FORMAT_UNSUPPORTED); }
+    # `<= 0`, not `== 0` (1.3.1): vani_format_new stores what it is given,
+    # and a negative channel count made bpf negative, which drained the
+    # ring without writing a frame.
     var bpf = vani_bytes_per_frame(fmt);
-    if (bpf == 0) { return vani_err_result(VANI_ERR_FORMAT_UNSUPPORTED); }
-    var avail_bytes = vani_ring_used(rb);
-    var avail_frames = avail_bytes / bpf;
+    if (bpf <= 0) { return vani_err_result(VANI_ERR_FORMAT_UNSUPPORTED); }
+    # The kernel moves frames of ITS configured size, which a HW_PARAMS
+    # re-run through vani_audio_handle(d) can change behind the
+    # VaniFormat's back; see _vani_device_kernel_bpf.
+    var kbpf = _vani_device_kernel_bpf(d);
+    if (kbpf != 0) {
+        if (kbpf != bpf) {
+            return vani_err_result_msg(VANI_ERR_FORMAT_UNSUPPORTED,
+              "device frame size differs from its VaniFormat");
+        }
+    }
+    var avail_frames = vani_ring_used(rb) / bpf;
     if (avail_frames == 0) { return vani_ok(0); }
-    # Copy into a contiguous scratch buffer — audio_write needs one.
+    # Hand the kernel one contiguous run — PEEK, write, then consume
+    # exactly what the device accepted. Until 1.2.0 this did
+    # vani_ring_read (which consumes) BEFORE the write, so a short write
+    # or an XRUN silently destroyed the un-written remainder — the ring
+    # had already dropped it and no caller could get it back. vani's own
+    # programs/vanitone.cyr documents the short-write contract that this
+    # function was violating. Finding H-2.
     #
-    # PEEK, write, then consume exactly what the device accepted. Until
-    # 1.2.0 this did vani_ring_read (which consumes) BEFORE the write,
-    # so a short write or an XRUN silently destroyed the un-written
-    # remainder — the ring had already dropped it and no caller could
-    # get it back. vani's own programs/vanitone.cyr documents the
-    # short-write contract that this function was violating. Finding H-2.
-    #
-    # The scratch buffer is cached on the device rather than alloc'd per
-    # call; the old code leaked one buffer per period out of a
-    # never-freeing bump allocator. Finding H-3.
+    # WRITEI copies the user buffer synchronously inside the ioctl and
+    # keeps no reference to it (pcm_lib.c do_transfer; agnos snd_write
+    # copies too), so when the frames lie in one run of the ring that run
+    # goes to the kernel in place (1.3.1). Only a run that wraps is
+    # gathered into the device scratch (H-3: cached on the device, not
+    # alloc'd per call). Through 1.3.0 every period was copied twice.
     var n_bytes = avail_frames * bpf;
-    var scratch = _vani_device_scratch(d, n_bytes);
-    if (scratch == 0) { return vani_err_result(VANI_ERR_WRITE); }
-    _vani_ring_peek(rb, scratch, n_bytes);
-    var res_tag, res = vani_play(d, scratch, avail_frames);
+    var src = _vani_ring_read_ptr(rb, n_bytes);
+    if (src == 0) {
+        # A closed device gets no scratch; vani_play would refuse anyway.
+        if (vani_audio_handle(d) == 0) { return vani_err_result(VANI_ERR_WRITE); }
+        src = _vani_device_scratch(d, n_bytes);
+        if (src == 0) { return vani_err_result(VANI_ERR_WRITE); }
+        _vani_ring_peek(rb, src, n_bytes);
+    }
+    var res_tag, res = vani_play(d, src, avail_frames);
     # On error nothing is consumed — the caller keeps its audio and can
     # retry after recovering the device.
     if (is_ok(res_tag) == 0) { return Err(res); }

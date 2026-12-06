@@ -43,6 +43,11 @@ and `agnos`.
 
 - The three CI legs (`x86_64`, `--aarch64`, `--agnos`) remain the definition
   of "builds". No Windows leg is added, so no maintenance burden is taken on.
+  *Correction (2026-12-06, 1.3.1):* when this ADR was written CI had no
+  `--agnos` leg — only x86_64 and the aarch64 cross-build — and the aarch64
+  leg never ran the suite. Both were added at 1.3.1 (an agnos DCE build of
+  `smoke` and `vanitone` that fails on any compiler warning, and the suite
+  under qemu-aarch64), so the sentence above is now true.
 - A clean PE compile carries **no** implied guarantee. Anyone who produces one
   is holding a stub, and this ADR is the answer to "but it built."
 - The failure mode is safe rather than wrong: `-ENOSYS` propagates through
@@ -75,5 +80,5 @@ retarget. Reversing this ADR is cheap; what it would cost is the backend.
   upstream rationale comment at `:41-50`
 - `src/alsa.cyr`, `src/mixer.cyr` — the 20 raw `syscall(SYS_IOCTL, …)` sites
 - [`docs/audit/2026-08-20-v1.2.0-audit.md`](../audit/2026-08-20-v1.2.0-audit.md) — finding L-5
-- [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) — the three gated targets
+- [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) — the three gated targets (all three since 1.3.1; see the correction above)
 - [ADR 0002](0002-freeze-full-vani-surface-at-1.0.md) — the SemVer freeze this sits under

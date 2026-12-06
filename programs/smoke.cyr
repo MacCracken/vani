@@ -5,9 +5,10 @@
 # full include chain parses and links without error. The emitted
 # binary writes a one-line banner and exits 0.
 #
-# Hardware integration tests (open a real ALSA device, play a tone)
-# live in tests/integration/ and are gated on a real audio card
-# being present — not part of the smoke gate.
+# The real-hardware checks (open a real ALSA device, play a tone) are
+# the other programs in programs/, run by hand on a box with a sound
+# card — not part of the smoke gate. The CPU suite is
+# tests/tcyr/vani.tcyr.
 
 include "src/lib.cyr"
 

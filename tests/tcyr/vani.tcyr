@@ -1,12 +1,16 @@
 # tests/tcyr/vani.tcyr — CPU-only test suite for vani
-# Pure-data assertions — no real audio device required. Hardware
-# integration tests (real PCM open/write) live under
-# tests/integration/ and are gated on a sound card being present.
-#
-# Sections: error codes, format math, ring buffer.
+# No real audio device required: pure-data assertions, plus ioctl
+# failure paths driven through fake handles (fd -1) and the busy-open
+# checks on FIFOs. The real-hardware checks are the programs in
+# programs/ (see CLAUDE.md, Quick Start), run by hand on a box with a
+# sound card. main() at the bottom lists the groups.
 
 include "src/lib.cyr"
 include "lib/assert.cyr"
+# thread.cyr: test_result_unwrap_err_ends_the_process spawns a worker
+# in a forked child (1.3.1). It resolves from the toolchain, as
+# assert.cyr does.
+include "lib/thread.cyr"
 
 # ================================================================
 # error.cyr
@@ -70,6 +74,9 @@ fn test_format_cd_is_44k_stereo_s16() {
     var f = vani_format_cd();
     assert_eq(vani_format_rate(f),     VANI_RATE_44K, "rate 44.1k");
     assert_eq(vani_format_channels(f), 2,             "stereo");
+    # The format half was unpinned through 1.3.0 (R1-53).
+    assert_eq(vani_format_bit_depth(f), 16,                    "16-bit");
+    assert_eq(vani_format_alsa(f),      SND_PCM_FORMAT_S16_LE, "S16_LE");
     return 0;
 }
 
@@ -77,6 +84,7 @@ fn test_bytes_per_sample() {
     assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_S8),       1, "s8");
     assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_U8),       1, "u8");
     assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_S16_LE),   2, "s16");
+    assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_S16_BE),   2, "s16 be");
     assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_S24_LE),   4, "s24 in 32");
     assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_S32_LE),   4, "s32");
     assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_FLOAT_LE), 4, "float");
@@ -318,11 +326,24 @@ fn test_audit_med1_ctl_path_two_digits() {
 }
 
 # LOW-1: malicious capacity must not loop the pow-of-2 helper.
+# The accept side is pinned through allocator accounting, not through
+# the ring coming back (1.3.1, R1-50): the 1 GiB payload is an ordinary
+# accounted mapping, and whether the host grants it (RLIMIT_AS, strict
+# overcommit, a small VM) is not vani's property — through 1.3.0 this
+# test failed on such hosts. A request the guard passes allocates the
+# 40-byte header first (src/buffer.cyr: header before payload); one it
+# rejects allocates nothing. One assertion runs on either path, so the
+# count is stable, and vani_ring_new's inclusive bound stays pinned.
 fn test_audit_low1_ring_capacity_capped() {
     var rb = vani_ring_new(VANI_RING_MAX_BYTES + 1);
     assert_eq(rb, 0, "1 GiB + 1 byte rejected");
+    var used0 = alloc_used();
     var rb2 = vani_ring_new(VANI_RING_MAX_BYTES);
-    assert(rb2 != 0, "exactly 1 GiB accepted");
+    if (rb2 != 0) {
+        assert_eq(vani_ring_size(rb2), VANI_RING_MAX_BYTES, "exactly 1 GiB accepted");
+    } else {
+        assert_eq(alloc_used() - used0, 40, "exactly 1 GiB passes the capacity guard");
+    }
     return 0;
 }
 
@@ -333,11 +354,11 @@ fn test_audit_low1_next_pow2_bounds() {
     return 0;
 }
 
-# DEFENSE-IN-DEPTH (CVE-2025-40269 class): audio_write/read must
-# refuse frame counts that could trigger narrower-int kernel
-# arithmetic. We can't actually call the syscall here without a
-# real fd, but we can prove the bound exists.
-fn test_audit_cve_2025_40269_frames_max_constant() {
+# AUDIO_FRAMES_MAX is a sanity bound on one transfer's frame count. It
+# is NOT a CVE mitigation: through 1.3.0 this test was named for
+# CVE-2025-40269, which is the USB-audio endpoint packet size at
+# HW_PARAMS and has nothing to do with WRITEI / READI (1.3.1, R4-02).
+fn test_audio_frames_max_constant() {
     assert_eq(AUDIO_FRAMES_MAX, 268435456, "2^28 cap");
     return 0;
 }
@@ -371,7 +392,7 @@ fn test_ioctl_size_encoding_matches_struct_size() {
     assert_eq((SNDRV_PCM_IOCTL_HW_REFINE >> 16) & 16383, 608, "HW_REFINE=608");
     # SW_PARAMS — 136 bytes
     assert_eq((SNDRV_PCM_IOCTL_SW_PARAMS >> 16) & 16383, 136, "SW_PARAMS=136");
-    # STATUS — 152 bytes (truncated to fit 14-bit size; older kernels)
+    # STATUS — 152 bytes, struct snd_pcm_status on 64-bit Linux
     assert_eq((SNDRV_PCM_IOCTL_STATUS    >> 16) & 16383, 152, "STATUS=152");
     # WRITEI / READI — 24 bytes (snd_xferi: result+buf+frames)
     assert_eq((SNDRV_PCM_IOCTL_WRITEI_FRAMES >> 16) & 16383, 24, "WRITEI=24");
@@ -473,9 +494,12 @@ fn test_ctl_elem_type_constants() {
 }
 
 # Verify _ctl_elem_id_init writes the iface and name correctly,
-# zeroes the rest, and bounds the name length.
+# zeroes the rest, and bounds the name length. The id starts DIRTY
+# (1.3.1, R1-54): through 1.3.0 it started as fresh, already-zero
+# memory, so dropping the memset passed.
 fn test_ctl_elem_id_init() {
     var eid = alloc(CTL_ELEM_ID_SIZE);
+    memset(eid, 0xAA, CTL_ELEM_ID_SIZE);
     _ctl_elem_id_init(eid, SNDRV_CTL_ELEM_IFACE_MIXER, "Master Playback Volume");
     assert_eq(load32(eid + CTL_ELEM_ID_NUMID), 0, "numid zeroed");
     assert_eq(load32(eid + CTL_ELEM_ID_IFACE), SNDRV_CTL_ELEM_IFACE_MIXER, "iface");
@@ -487,6 +511,14 @@ fn test_ctl_elem_id_init() {
     assert_eq(load8(eid + CTL_ELEM_ID_NAME_OFF + 1),  0x61, "a");
     assert_eq(load8(eid + CTL_ELEM_ID_NAME_OFF + 2),  0x73, "s");
     assert_eq(load8(eid + CTL_ELEM_ID_NAME_OFF + 3),  0x74, "t");
+    # The rest of the name field after the 22-byte name is zero.
+    var z = 0;
+    var k = 22;
+    while (k < CTL_ELEM_ID_NAME_LEN) {
+        if (load8(eid + CTL_ELEM_ID_NAME_OFF + k) != 0) { z = z + 1; }
+        k = k + 1;
+    }
+    assert_eq(z, 0, "name field zero-filled past the name");
     return 0;
 }
 
@@ -499,6 +531,14 @@ fn test_ctl_elem_id_init_truncates_long_name() {
       "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
     # Byte at offset NAME_OFF + 43 must be 0 (null terminator).
     assert_eq(load8(eid + CTL_ELEM_ID_NAME_OFF + 43), 0, "null at +43");
+    # ...and the 43 bytes before it are the name's first 43 'A's.
+    var na = 0;
+    var k = 0;
+    while (k < 43) {
+        if (load8(eid + CTL_ELEM_ID_NAME_OFF + k) == 0x41) { na = na + 1; }
+        k = k + 1;
+    }
+    assert_eq(na, 43, "43 bytes of the long name copied");
     # Index field at +60 must still be zero (not overwritten).
     assert_eq(load32(eid + CTL_ELEM_ID_INDEX), 0, "index untouched");
     return 0;
@@ -547,10 +587,20 @@ fn test_vani_state_from_raw() {
     return 0;
 }
 
+# Every name, by content (1.3.1, R1-53: through 1.3.0 three of the ten
+# were checked, and only by length).
 fn test_vani_state_name() {
-    assert_eq(strlen(vani_state_name(VANI_STATE_OPEN)),     4,  "OPEN");
-    assert_eq(strlen(vani_state_name(VANI_STATE_PREPARED)), 8,  "PREPARED");
-    assert_eq(strlen(vani_state_name(VANI_STATE_UNKNOWN)),  7,  "UNKNOWN");
+    assert_streq(vani_state_name(VANI_STATE_OPEN),         "OPEN", "OPEN");
+    assert_streq(vani_state_name(VANI_STATE_SETUP),        "SETUP", "SETUP");
+    assert_streq(vani_state_name(VANI_STATE_PREPARED),     "PREPARED", "PREPARED");
+    assert_streq(vani_state_name(VANI_STATE_RUNNING),      "RUNNING", "RUNNING");
+    assert_streq(vani_state_name(VANI_STATE_XRUN),         "XRUN", "XRUN");
+    assert_streq(vani_state_name(VANI_STATE_DRAINING),     "DRAINING", "DRAINING");
+    assert_streq(vani_state_name(VANI_STATE_PAUSED),       "PAUSED", "PAUSED");
+    assert_streq(vani_state_name(VANI_STATE_SUSPENDED),    "SUSPENDED", "SUSPENDED");
+    assert_streq(vani_state_name(VANI_STATE_DISCONNECTED), "DISCONNECTED", "DISCONNECTED");
+    assert_streq(vani_state_name(VANI_STATE_UNKNOWN),      "UNKNOWN", "UNKNOWN");
+    assert_streq(vani_state_name(42),                      "UNKNOWN", "out of range → UNKNOWN");
     return 0;
 }
 
@@ -842,10 +892,6 @@ fn test_hwparam_interval_index_constants() {
     return 0;
 }
 
-# Structural invariants tying the enum to the struct layout: the
-# interval array is 12 entries (the ii<12 loop bound in _hwp_init_any)
-# and the mask array is 3 (the mi<3 bound). If someone renumbers the
-# enum without touching the loops, this fires.
 # The mask writers compute `param - FIRST_MASK`, symmetric with the
 # interval writers' `param - FIRST_INTERVAL`. Pin the resulting slots so
 # the symmetry is enforced rather than merely intended.
@@ -861,6 +907,10 @@ fn test_hwparam_mask_slots_resolve() {
     return 0;
 }
 
+# Structural invariants tying the enum to the struct layout: the
+# interval array is 12 entries (the ii<12 loop bound in _hwp_init_any)
+# and the mask array is 3 (the mi<3 bound). If someone renumbers the
+# enum without touching the loops, this fires.
 fn test_hwparam_group_extents() {
     var n_interval = SNDRV_PCM_HW_PARAM_LAST_INTERVAL
     - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL + 1;
@@ -1226,8 +1276,11 @@ fn test_device_scratch_rejects_bad_size() {
 # did not, and the open-then-use sequence in src/alsa.cyr's own header
 # comment SIGSEGV'd (reproduced as exit 139).
 #
-# This test IS its own proof: if a guard is removed, the process
-# faults and the suite dies rather than reporting a failure.
+# A removed guard shows one of two ways: the call faults and the suite
+# dies (most entry points dereference the handle), or the row fails by
+# value (audio_avail's Linux arm returns AUDIO_FRAMES_MAX without a
+# dereference). audio_write_nb's guard is provable only on agnos: on Linux
+# it delegates to audio_write, whose own guard answers.
 fn test_audio_null_handle_is_safe() {
     assert_eq(audio_prepare(0),  0 - 1, "audio_prepare(0)");
     assert_eq(audio_start(0),    0 - 1, "audio_start(0)");
@@ -1240,6 +1293,11 @@ fn test_audio_null_handle_is_safe() {
     assert_eq(audio_channels(0),    0 - 1, "audio_channels(0)");
     assert_eq(audio_bit_depth(0),   0 - 1, "audio_bit_depth(0)");
     assert_eq(audio_write_bytes(0, 0, 16), 0 - 1, "audio_write_bytes(0,..)");
+    # The playback entry points were missing here through 1.3.0 (R1-40):
+    # removing audio_write's guard brought the SIGSEGV back unseen.
+    assert_eq(audio_write(0, 0, 1),    0 - 1, "audio_write(0,..)");
+    assert_eq(audio_write_nb(0, 0, 1), 0 - 1, "audio_write_nb(0,..)");
+    assert_eq(audio_avail(0),          0 - 1, "audio_avail(0)");
     return 0;
 }
 
@@ -1267,9 +1325,10 @@ fn test_vani_null_handle_is_safe() {
 # kernel for four consecutive audits with zero assertions on it.
 
 # The two group extents are hardcoded as loop bounds in
-# _hwp_init_any (`while (mi < 3)`, `while (ii < 12)`, src/alsa.cyr:213,223).
-# If a kernel bump grows either group, the enum and the loops must
-# move together — this is the assertion that ties them.
+# _hwp_init_any (`while (mi < 3)`, `while (ii < 12)`). If a kernel bump
+# grows either group, the enum and the loops must move together — the
+# extent assertions in test_hwparam_interval_index_constants and
+# test_hwparam_group_extents (above, with the UAPI pins) tie them.
 
 # Ties the absolute param numbers to the array slots the code
 # actually addresses. Every interval call site computes
@@ -1303,7 +1362,8 @@ fn test_hwparam_slot_offsets_are_uapi_correct() {
       "BUFFER_BYTES slot 10 → +380");
     assert_eq(_hwp_interval_off(SNDRV_PCM_HW_PARAM_TICK_TIME    - base), 392,
       "TICK_TIME slot 11 → +392");
-    # Mask params are used absolutely (no subtraction) — pin those too.
+    # Mask slots (param - FIRST_MASK since 1.2.2; FIRST_MASK is 0) — pin
+    # those too.
     assert_eq(_hwp_mask_off(SNDRV_PCM_HW_PARAM_ACCESS),    4,  "ACCESS mask +4");
     assert_eq(_hwp_mask_off(SNDRV_PCM_HW_PARAM_FORMAT),    36, "FORMAT mask +36");
     assert_eq(_hwp_mask_off(SNDRV_PCM_HW_PARAM_SUBFORMAT), 68, "SUBFORMAT mask +68");
@@ -1389,10 +1449,10 @@ fn test_ctl_elem_type_constants_full() {
     return 0;
 }
 
-# snd_ctl_elem_list. PIDS=16 is the load-bearing one: src/mixer.cyr:334
-# writes a userspace heap pointer there for the kernel to fill. A wrong
-# offset hands the kernel a pointer assembled from the adjacent
-# offset/space/used/count u32 pair.
+# snd_ctl_elem_list. PIDS=16 is the load-bearing one:
+# vani_mixer_list_elements writes a userspace heap pointer there for the
+# kernel to fill. A wrong offset hands the kernel a pointer assembled
+# from the adjacent offset/space/used/count u32 pair.
 
 # The enum-value → mask-bit-position identity, checked behaviourally
 # so a renumber shows up as a wrong bit rather than a matching pair
@@ -1447,22 +1507,39 @@ fn test_ctl_path_exact_strings() {
 # ================================================================
 # alsa.cyr input guards — reached before any syscall
 # ================================================================
-# Every assertion here exercises a guard that returns before the
-# `#ifdef` split and before any pointer is dereferenced, so it is
-# both target-independent and safe with a null / fake handle.
+# The assertions here exercise guards that return before the `#ifdef`
+# split and before any pointer is dereferenced, so they are safe with a
+# null / fake handle — except the at-cap rows in
+# test_audio_frame_bounds_reject, which deliberately reach the ioctl (they
+# assume the Linux arm: on agnos the write would clamp and reach snd_write).
 # AUDIO_FRAMES_MAX previously existed only as an asserted constant;
 # nothing proved the guard that uses it.
 
+# A fake fd -1 handle, not 0 (1.3.1, R1-39): through 1.3.0 this passed
+# dev = 0, so the null guard answered first and the frame guards it is
+# named for were never reached. With fd -1 a guard that is removed lets
+# the call reach the ioctl, which answers -EBADF, not -1.
 fn test_audio_frame_bounds_reject() {
-    assert_eq(audio_write(0, 0, 0 - 1), 0 - 1, "write rejects negative frames");
-    assert_eq(audio_write(0, 0, AUDIO_FRAMES_MAX + 1), 0 - 1,
+    var h = alloc(32);
+    store64(h, 0 - 1);
+    store64(h + 8, 48000);
+    store64(h + 16, 2);
+    store64(h + 24, 16);
+    assert_eq(audio_write(h, 0, 0 - 1), 0 - 1, "write rejects negative frames");
+    assert_eq(audio_write(h, 0, AUDIO_FRAMES_MAX + 1), 0 - 1,
       "write rejects > 2^28 frames");
-    assert_eq(audio_read(0, 0, 0 - 1), 0 - 1, "read rejects negative frames");
-    assert_eq(audio_read(0, 0, AUDIO_FRAMES_MAX + 1), 0 - 1,
+    assert_eq(audio_read(h, 0, 0 - 1), 0 - 1, "read rejects negative frames");
+    assert_eq(audio_read(h, 0, AUDIO_FRAMES_MAX + 1), 0 - 1,
       "read rejects > 2^28 frames");
-    assert_eq(audio_write_nb(0, 0, 0 - 1), 0 - 1, "write_nb rejects negative");
-    assert_eq(audio_write_nb(0, 0, AUDIO_FRAMES_MAX + 1), 0 - 1,
+    assert_eq(audio_write_nb(h, 0, 0 - 1), 0 - 1, "write_nb rejects negative");
+    assert_eq(audio_write_nb(h, 0, AUDIO_FRAMES_MAX + 1), 0 - 1,
       "write_nb rejects > 2^28");
+    # The cap itself passes the guard and reaches the ioctl (-EBADF here),
+    # for both directions — a `>=` cap would refuse it with -1.
+    assert(audio_write(h, 0, AUDIO_FRAMES_MAX) != 0 - 1, "the cap itself reaches the ioctl");
+    var rr = audio_read(h, 0, AUDIO_FRAMES_MAX);
+    assert(rr < 0, "read at the cap fails at the ioctl");
+    assert(rr != 0 - 1, "read: exactly 2^28 passes the cap");
     return 0;
 }
 
@@ -1497,16 +1574,18 @@ fn test_audio_param_range_guards() {
     return 0;
 }
 
-# audio_write_bytes derives bytes-per-frame from the handle; a
-# handle that never went through set_params yields bpf 0 and must
-# fail rather than divide by zero.
+# audio_write_bytes derives bytes-per-frame from the handle; a handle
+# that never went through set_params has an unknown width (bps 0) and
+# must fail rather than divide by zero. The bpf == 0 guard itself (a
+# known width with 0 channels) is pinned in
+# test_write_bytes_s24_stride_at_call_site.
 fn test_audio_write_bytes_rejects_unconfigured_handle() {
     var fake = alloc(32);
     store64(fake, 0 - 1);
     store64(fake + 8, 0);
     store64(fake + 16, 0);   # channels 0
     store64(fake + 24, 0);   # bit_depth 0
-    assert_eq(audio_write_bytes(fake, 0, 1024), 0 - 1, "bpf 0 → -1");
+    assert_eq(audio_write_bytes(fake, 0, 1024), 0 - 1, "unknown width (bps 0) → -1");
     return 0;
 }
 
@@ -1656,34 +1735,43 @@ fn test_open_rejects_out_of_range_card() {
     return 0;
 }
 
-# _vani_round_period drives both latency presets; a bug here
-# mis-sizes every period and buffer vani ever negotiates.
-fn test_round_period_grain() {
-    assert_eq(_vani_round_period(0 - 1), 16, "negative clamps to 16");
-    assert_eq(_vani_round_period(0),     16, "zero clamps to 16");
-    assert_eq(_vani_round_period(15),    16, "below grain clamps to 16");
-    assert_eq(_vani_round_period(16),    16, "exact grain unchanged");
-    assert_eq(_vani_round_period(17),    32, "rounds up to next multiple");
-    assert_eq(_vani_round_period(31),    32, "just below rounds up");
-    assert_eq(_vani_round_period(32),    32, "exact multiple unchanged");
-    assert_eq(_vani_round_period(441),   448, "44.1k 10 ms grain");
-    assert_eq(_vani_round_period(480),   480, "48k 10 ms is already aligned");
-    assert_eq(_vani_round_period(705),   720, "44.1k 16 ms grain");
-    assert_eq(_vani_round_period(768),   768, "48k 16 ms is already aligned");
+# The presets size their period with _vani_preset_period, which rounds
+# UP to the format's grain: 128 bytes' worth of frames, never below 16
+# (1.3.1, R2-01 — snd-hda-intel steps PERIOD_BYTES / BUFFER_BYTES by 128
+# on AMD, NVIDIA/ATI HDMI and more; the old 16-frame grain fell short of
+# that below 8 bytes per frame). This replaces the 1.3.0 tests of
+# _vani_round_period, which re-derived the presets' arithmetic instead of
+# observing it (R1-49) and is gone.
+fn test_period_grain() {
+    var st = vani_format_default();
+    assert_eq(_vani_period_grain(st), 32, "S16 stereo: 32 frames = 128 bytes");
+    var mono = vani_format_new(48000, 1, 16, SND_PCM_FORMAT_S16_LE);
+    assert_eq(_vani_period_grain(mono), 64, "S16 mono: 64 frames = 128 bytes");
+    var s32 = vani_format_new(48000, 2, 32, SND_PCM_FORMAT_S32_LE);
+    assert_eq(_vani_period_grain(s32), 16, "32-bit stereo: 16 frames (floor)");
+    var three = vani_format_new(48000, 3, 16, SND_PCM_FORMAT_S16_LE);
+    assert_eq(_vani_period_grain(three), 64, "S16 3ch (6 B): 64 frames = 384 B");
+    var six = vani_format_new(48000, 6, 16, SND_PCM_FORMAT_S16_LE);
+    assert_eq(_vani_period_grain(six), 32, "S16 5.1 (12 B): 32 frames = 384 B");
+    var bad = vani_format_new(48000, 2, 0, 99);
+    assert_eq(_vani_period_grain(bad), 16, "unknown format: the 16-frame floor");
     return 0;
 }
 
-# The arithmetic the presets perform, pinned independently of the
-# ioctl that consumes it.
 fn test_latency_preset_period_math() {
-    assert_eq(_vani_round_period((VANI_RATE_48K * 10) / 1000), 480,
-      "low-latency period at 48k = 480 frames (10 ms)");
-    assert_eq(_vani_round_period((VANI_RATE_48K * 10) / 1000) * 4, 1920,
-      "low-latency buffer at 48k = 4 periods");
-    assert_eq(_vani_round_period((VANI_RATE_48K * 16) / 1000), 768,
-      "casual period at 48k = 768 frames (16 ms)");
-    assert_eq(_vani_round_period((VANI_RATE_44K * 10) / 1000), 448,
-      "low-latency period at 44.1k rounds 441 → 448");
+    var st = vani_format_default();
+    assert_eq(_vani_preset_period(st, 10), 480, "48k stereo 10 ms = 480 (aligned)");
+    assert_eq(_vani_preset_period(st, 16), 768, "48k stereo 16 ms = 768 (aligned)");
+    var cd = vani_format_cd();
+    assert_eq(_vani_preset_period(cd, 10), 448, "44.1k 10 ms: 441 -> 448");
+    assert_eq(_vani_preset_period(cd, 16), 736,
+      "44.1k 16 ms: 705 -> 736 (720 was 2880 B, not a 128-B multiple)");
+    assert_eq((_vani_preset_period(cd, 16) * 4) & 127, 0, "CD casual period is 128-B aligned");
+    var mono = vani_format_new(48000, 1, 16, SND_PCM_FORMAT_S16_LE);
+    assert_eq(_vani_preset_period(mono, 10), 512, "48k mono 10 ms: 480 -> 512");
+    assert_eq((_vani_preset_period(mono, 10) * 2) & 127, 0, "mono period is 128-B aligned");
+    var slow = vani_format_new(8000, 2, 16, SND_PCM_FORMAT_S16_LE);
+    assert_eq(_vani_preset_period(slow, 1), 32, "below one grain -> one grain");
     return 0;
 }
 
@@ -1958,6 +2046,10 @@ fn test_err_code_values() {
     assert_eq(VANI_ERR_BUFFER_EMPTY,         20, "BUFFER_EMPTY");
     assert_eq(VANI_ERR_BUFFER_SIZE,          21, "BUFFER_SIZE");
     assert_eq(VANI_ERR_YUKTI_DESCRIPTOR,     22, "YUKTI_DESCRIPTOR");
+    # DRAIN / DROP (1.2.8) were outside every "exhaustive" table through
+    # 1.3.0 (R1-46).
+    assert_eq(VANI_ERR_DRAIN,                23, "DRAIN");
+    assert_eq(VANI_ERR_DROP,                 24, "DROP");
     assert_eq(VANI_ERR_OTHER,                99, "OTHER sentinel");
     return 0;
 }
@@ -1986,6 +2078,8 @@ fn test_err_names_exhaustive() {
     assert_streq(vani_err_name(VANI_ERR_BUFFER_EMPTY),         "ring buffer empty", "BUFFER_EMPTY");
     assert_streq(vani_err_name(VANI_ERR_BUFFER_SIZE),          "ring buffer size invalid", "BUFFER_SIZE");
     assert_streq(vani_err_name(VANI_ERR_YUKTI_DESCRIPTOR),     "yukti descriptor invalid", "YUKTI_DESCRIPTOR");
+    assert_streq(vani_err_name(VANI_ERR_DRAIN),                "drain failed", "DRAIN");
+    assert_streq(vani_err_name(VANI_ERR_DROP),                 "drop failed", "DROP");
     assert_streq(vani_err_name(VANI_ERR_OTHER),                "other error", "OTHER");
     assert_streq(vani_err_name(55), "unknown error", "unmapped code falls through");
     return 0;
@@ -1994,11 +2088,11 @@ fn test_err_names_exhaustive() {
 fn test_err_recoverable_exhaustive() {
     var code = 0;
     var rec = 0;
-    while (code <= VANI_ERR_YUKTI_DESCRIPTOR) {
+    while (code <= VANI_ERR_DROP) {
         rec = rec + vani_err_is_recoverable(code);
         code = code + 1;
     }
-    assert_eq(rec, 3, "exactly 3 of codes 0..22 are recoverable");
+    assert_eq(rec, 3, "exactly 3 of codes 0..24 are recoverable");
     assert_eq(vani_err_is_recoverable(VANI_ERR_OTHER), 0, "OTHER is fatal");
     assert_eq(vani_err_is_recoverable(55), 0, "unmapped code is fatal");
     return 0;
@@ -2019,10 +2113,19 @@ fn test_err_result_helpers() {
     return 0;
 }
 
+# enable() may refuse since 1.3.1 (R2-04): on x86 without an invariant
+# TSC (QEMU TCG CPU models, KVM guests without +invtsc) sakshi's clock
+# init would exit the calling thread, so enable answers -1 and stays
+# off. The assertions follow the answer, so the suite holds on such a
+# host too, and both answers keep the flag consistent with the return.
 fn test_observability_toggle_defaults_silent() {
     assert_eq(vani_observability_is_enabled(), 0, "silent by default");
-    vani_observability_enable();
-    assert_eq(vani_observability_is_enabled(), 1, "enable() sets the flag");
+    var er = vani_observability_enable();
+    if (er == 0) {
+        assert_eq(vani_observability_is_enabled(), 1, "enable() sets the flag");
+    } else {
+        assert_eq(vani_observability_is_enabled(), 0, "a refused enable() leaves it off");
+    }
     vani_observability_disable();
     assert_eq(vani_observability_is_enabled(), 0, "disable() clears it");
     return 0;
@@ -2081,14 +2184,18 @@ fn test_frame_math_against_literals() {
 # `cyrius test --agnos` leg is ever added, wrap the group in
 # `#ifdef CYRIUS_TARGET_AGNOS` / `#else`.
 
-fn _test_bad_fd_device(): i64 {
+fn _test_bad_fd_device_dir(dir): i64 {
     var h = alloc(32);
     store64(h, 0 - 1);        # fd = -1 → every ioctl returns -EBADF
     store64(h + 8, 0);
     store64(h + 16, 0);
     store64(h + 24, 0);
-    var _rt12, _rv12 = _vani_device_wrap(h, 0, 0, VANI_PLAYBACK);
+    var _rt12, _rv12 = _vani_device_wrap(h, 0, 0, dir);
     return _rv12;
+}
+
+fn _test_bad_fd_device(): i64 {
+    return _test_bad_fd_device_dir(VANI_PLAYBACK);
 }
 
 fn test_ioctl_failure_maps_to_hw_and_sw_params() {
@@ -2191,10 +2298,12 @@ fn test_write_failure_without_xrun_is_write_err() {
     assert_eq(vani_err_code(_cv2),
       VANI_ERR_WRITE, "non-XRUN write failure → VANI_ERR_WRITE");
     assert_eq(vani_xrun_count(d), 0, "xrun counter NOT incremented");
-    var _ct3, _cv3 = vani_record(d, buf, 4);
+    # vani_record needs a CAPTURE handle since 1.3.1 (R1-01).
+    var dc = _test_bad_fd_device_dir(VANI_CAPTURE);
+    var _ct3, _cv3 = vani_record(dc, buf, 4);
     assert_eq(vani_err_code(_cv3),
       VANI_ERR_READ, "non-XRUN read failure → VANI_ERR_READ");
-    assert_eq(vani_xrun_count(d), 0, "xrun counter still 0 after read failure");
+    assert_eq(vani_xrun_count(dc), 0, "xrun counter still 0 after read failure");
     return 0;
 }
 
@@ -2258,8 +2367,8 @@ fn test_mixer_elem_info_failure_maps_to_mixer_elem() {
 }
 
 fn test_result_unwrap_passes_ok_through() {
-    # Only the Ok arm is testable in-process — the Err arm calls
-    # sys_exit(1) by design.
+    # The Err arm ends the process by design (exit_group since 1.3.1);
+    # test_result_unwrap_err_ends_the_process runs it in a forked child.
     var ok_tag, ok_val = vani_ok(7);
     assert_eq(vani_result_unwrap(ok_tag, ok_val), 7, "unwrap of Ok returns the payload");
     return 0;
@@ -2361,14 +2470,16 @@ fn test_recovery_each_action_has_one_state() {
     return 0;
 }
 
-# The five actions must be distinct — they are compared with == in both
-# transfer paths, so a collision would silently merge two branches.
+# The six actions must be distinct — they are compared with == in both
+# transfer paths, so a collision would silently merge two branches
+# (REISSUE == FAIL would reissue every hard failure once).
 fn test_recovery_actions_are_distinct() {
     assert_eq(VANI_RECOVERY_OK,        0, "OK=0");
     assert_eq(VANI_RECOVERY_REPREPARE, 1, "REPREPARE=1");
     assert_eq(VANI_RECOVERY_RESUME,    2, "RESUME=2");
     assert_eq(VANI_RECOVERY_GONE,      3, "GONE=3");
     assert_eq(VANI_RECOVERY_FAIL,      4, "FAIL=4");
+    assert_eq(VANI_RECOVERY_REISSUE,   5, "REISSUE=5 (1.3.1)");
     return 0;
 }
 
@@ -2560,20 +2671,42 @@ fn test_mixer_elem_info_fails_on_bad_fd() {
     return 0;
 }
 
-# The observability emitters are no-ops until enabled, and must not
-# fault for any code in the taxonomy once they are.
+# The observability emitters are no-ops until enabled, and emit exactly
+# one event per code once they are — observed through sakshi's ring
+# output (1.3.1, R1-47: this test held two assertions that could not
+# fail, and never enabled the emitter).
 fn test_error_emitters_are_safe_for_every_code() {
-    vani_observability_disable();
+    var named = 0;
     var c = 0;
-    while (c < 25) {
-        _vani_sk_emit_err(c);
+    while (c <= VANI_ERR_DROP) {
+        if (streq(vani_err_name(c), "unknown error") == 0) { named = named + 1; }
         c = c + 1;
     }
-    assert_eq(1, 1, "disabled emitter is a no-op for every code");
-    c = 0;
-    while (c < 25) {
-        assert(vani_err_name(c) != 0, "every code has a name");
-        c = c + 1;
+    assert_eq(named, VANI_ERR_DROP + 1, "every code 0..DROP has its own name");
+    vani_observability_disable();
+    if (vani_observability_enable() == 0) {
+        sakshi_output_buffer();
+        sakshi_ring_clear();
+        vani_observability_disable();
+        c = 0;
+        while (c <= VANI_ERR_DROP) {
+            _vani_sk_emit_err(c);
+            c = c + 1;
+        }
+        assert_eq(sakshi_ring_event_count(), 0, "disabled: no code emits");
+        vani_observability_enable();
+        c = 0;
+        while (c <= VANI_ERR_DROP) {
+            _vani_sk_emit_err(c);
+            c = c + 1;
+        }
+        assert_eq(sakshi_ring_event_count(), VANI_ERR_DROP + 1, "enabled: one event per code");
+        vani_observability_disable();
+        sakshi_ring_clear();
+        sakshi_set_output(SK_OUT_STDERR);
+    } else {
+        assert_eq(vani_observability_is_enabled(), 0, "no invariant TSC: enable refused");
+        assert_eq(vani_observability_is_enabled(), 0, "(two rows on either path)");
     }
     # vani_err_print_name writes the name to stderr. Called once so the
     # function is genuinely exercised rather than merely mentioned —
@@ -2756,11 +2889,11 @@ fn test_predicates_are_bool() {
     assert(!empty, "filled ring is_empty → false");
     assert(full, "filled ring is_full → true");
 
-    vani_observability_enable();
+    var oer = vani_observability_enable();
     var on: bool = vani_observability_is_enabled();
     vani_observability_disable();
     var off: bool = vani_observability_is_enabled();
-    assert(on, "observability on → true");
+    assert(on == (oer == 0), "observability on → true (unless enable refused)");
     assert(!off, "observability off → false");
 
     var rec: bool = vani_err_is_recoverable(VANI_ERR_UNDERRUN);
@@ -2795,6 +2928,1249 @@ fn test_predicates_are_bool() {
     var outside: bool = _hwp_interval_contains(&iv, 3, 96000);
     assert(inside, "44100 in [44100, 48000] → true");
     assert(!outside, "96000 in [44100, 48000] → false");
+    return 0;
+}
+
+# ================================================================
+# 1.3.1 sweep — regression tests
+# ================================================================
+# One function per repaired defect (or a small family of them), each
+# named for what it pins. The finding IDs in the comments are the
+# 1.3.1 audit's (docs/audit/2026-12-06-v1.3.1-audit.md).
+
+# ---- error model ----------------------------------------------------
+
+# R1-15: vani_err_result hands out one shared, read-only record per
+# code, so a loop that keeps getting an Err no longer grows the heap.
+fn test_err_result_is_shared_and_allocation_free() {
+    var t1, e1 = vani_err_result(VANI_ERR_BUFFER_FULL);
+    var t2, e2 = vani_err_result(VANI_ERR_BUFFER_FULL);
+    assert_eq(e1, e2, "two Errs of one code share a record");
+    var t3, e3 = vani_err_result(VANI_ERR_WRITE);
+    assert(e3 != e1, "different codes, different records");
+    assert_eq(vani_err_code(e1), VANI_ERR_BUFFER_FULL, "shared record keeps its code");
+    assert_eq(vani_err_detail(e1), 0, "shared record carries no detail");
+    # Stamp every slot, THEN check every record: a slot collision would
+    # leave a record holding a later code.
+    var ptrs = alloc(8 * (VANI_ERR_DROP + 2));
+    var c = 0;
+    while (c <= VANI_ERR_DROP) {
+        var tc, ec = vani_err_result(c);
+        store64(ptrs + c * 8, ec);
+        c = c + 1;
+    }
+    var to, eo = vani_err_result(VANI_ERR_OTHER);
+    store64(ptrs + (VANI_ERR_DROP + 1) * 8, eo);
+    var bad = 0;
+    c = 0;
+    while (c <= VANI_ERR_DROP) {
+        if (vani_err_code(load64(ptrs + c * 8)) != c) { bad = bad + 1; }
+        c = c + 1;
+    }
+    if (vani_err_code(eo) != VANI_ERR_OTHER) { bad = bad + 1; }
+    assert_eq(bad, 0, "every code 0..DROP and OTHER has its own slot");
+    var tu, eu = vani_err_result(1234);
+    assert_eq(vani_err_code(eu), 1234, "a code outside the table still gets its own record");
+    var used0 = alloc_used();
+    var n = 0;
+    while (n < 1000) {
+        var lt, lv = vani_err_result(VANI_ERR_BUFFER_FULL);
+        n = n + 1;
+    }
+    assert_eq(alloc_used() - used0, 0, "1000 table-code Errs allocate nothing");
+    return 0;
+}
+
+fn _unwrap_on_worker(arg): i64 {
+    var t, v = vani_err_result(VANI_ERR_DISCONNECTED);
+    vani_result_unwrap(t, v);
+    return 0;
+}
+
+# R2-03: unwrap(Err) ends the PROCESS (exit_group), not just the
+# calling thread. Forked so the exit does not take the suite with it;
+# the child's stderr is closed so its "vani error:" line stays quiet.
+fn test_result_unwrap_err_ends_the_process() {
+    var pid = sys_fork();
+    if (pid == 0) {
+        sys_close(2);
+        var th = thread_create(&_unwrap_on_worker, 0);
+        if (th != 0) { thread_join(th); }
+        sys_exit_group(0);   # reached only if unwrap ended just the worker
+    }
+    assert(pid > 0, "fork");
+    var st = 0;
+    sys_waitpid(pid, &st, 0);
+    assert_eq((st >> 8) & 255, 1, "unwrap(Err) on a worker thread exits the process with 1");
+    return 0;
+}
+
+# R1-47 / R2-11: the emitter's live path, observed through sakshi's
+# ring output. Through 1.3.0 no test enabled observability and then
+# produced an Err, and the detail never reached the log.
+fn test_observability_emits_through_sakshi() {
+    vani_observability_disable();
+    if (vani_observability_enable() != 0) {
+        # No invariant TSC: vani refused and never touched sakshi's clock,
+        # which is the behaviour under test on such a host (R2-04).
+        assert_eq(vani_observability_is_enabled(), 0, "refused enable stays off");
+        return 0;
+    }
+    vani_observability_disable();
+    sakshi_output_buffer();
+    sakshi_ring_clear();
+    var t0, e0 = vani_err_result(VANI_ERR_WRITE);
+    assert_eq(sakshi_ring_event_count(), 0, "disabled: no event");
+    vani_observability_enable();
+    var t1, e1 = vani_err_result(VANI_ERR_WRITE);
+    var t2, e2 = vani_err_result(VANI_ERR_UNDERRUN);
+    assert_eq(sakshi_ring_event_count(), 2, "enabled: one event per Err");
+    var raw[512];
+    sakshi_ring_read_raw(&raw, 512);
+    var l1 = load16(&raw + 10);
+    assert_eq(load8(&raw + 8), SK_ERROR, "WRITE logs at ERROR");
+    assert_eq(l1, 12, "message is the name, 'write failed'");
+    assert_eq(load8(&raw + 12 + l1 + 8), SK_WARN, "UNDERRUN (recoverable) logs at WARN");
+    sakshi_ring_clear();
+    var t3, e3 = vani_err_result_msg(VANI_ERR_MIXER_ELEM, "ELEM_INFO failed");
+    sakshi_ring_read_raw(&raw, 512);
+    assert_eq(sakshi_ring_event_count(), 1, "one event for a detail Err");
+    assert_eq(load16(&raw + 10), 37, "'mixer element error: ELEM_INFO failed'");
+    assert_eq(load8(&raw + 12 + 19), 58, "':' joins name and detail");
+    assert_eq(load8(&raw + 8), SK_ERROR, "a non-recoverable detail Err logs at ERROR");
+    sakshi_ring_clear();
+    var long = alloc(301);
+    memset(long, 65, 300);
+    store8(long + 300, 0);
+    var t4, e4 = vani_err_result_msg(VANI_ERR_MIXER_ELEM, long);
+    sakshi_ring_read_raw(&raw, 512);
+    assert_eq(load16(&raw + 10), 221, "detail cut at 200 bytes (19 + 2 + 200)");
+    vani_observability_disable();
+    sakshi_ring_clear();
+    sakshi_set_output(SK_OUT_STDERR);
+    return 0;
+}
+
+# R1-02 / R1-10: the classifier's two errno rows.
+fn test_recovery_enodev_and_eintr() {
+    assert_eq(_vani_recovery_for(0 - 19, 0 - 1), VANI_RECOVERY_GONE,
+      "-ENODEV with STATUS failed → GONE (a real unplug)");
+    assert_eq(_vani_recovery_for(0 - 19, SND_PCM_STATE_RUNNING), VANI_RECOVERY_GONE,
+      "-ENODEV → GONE whatever the state reads");
+    assert_eq(_vani_recovery_for(0 - 32, 0 - 1), VANI_RECOVERY_FAIL,
+      "-EPIPE with STATUS failed stays FAIL");
+    assert_eq(_vani_recovery_for(0 - 4, SND_PCM_STATE_RUNNING), VANI_RECOVERY_REISSUE,
+      "-EINTR on RUNNING → REISSUE");
+    assert_eq(_vani_recovery_for(0 - 4, SND_PCM_STATE_PREPARED), VANI_RECOVERY_REISSUE,
+      "-EINTR on PREPARED → REISSUE");
+    assert_eq(_vani_recovery_for(0 - 4, SND_PCM_STATE_XRUN), VANI_RECOVERY_REPREPARE,
+      "-EINTR that raced an XRUN re-prepares");
+    assert_eq(_vani_recovery_for(0 - 4, SND_PCM_STATE_SUSPENDED), VANI_RECOVERY_RESUME,
+      "-EINTR that raced a suspend resumes");
+    assert_eq(_vani_recovery_for(0 - 4, SND_PCM_STATE_DISCONNECTED), VANI_RECOVERY_GONE,
+      "-EINTR on a gone device is GONE");
+    assert_eq(_vani_recovery_for(0 - 4, SND_PCM_STATE_SETUP), VANI_RECOVERY_FAIL,
+      "-EINTR on SETUP stays FAIL");
+    assert_eq(_vani_recovery_for(0 - 4, 0 - 1), VANI_RECOVERY_FAIL,
+      "-EINTR with STATUS failed stays FAIL");
+    assert_eq(_vani_recovery_for(0 - 5, SND_PCM_STATE_RUNNING), VANI_RECOVERY_FAIL,
+      "-EIO on RUNNING stays FAIL");
+    return 0;
+}
+
+# R1-27: after RESUME fails, prepare only a stream that needs it.
+fn test_resume_needs_prepare_by_state() {
+    var running: bool = _vani_resume_needs_prepare(SND_PCM_STATE_RUNNING);
+    var prepared: bool = _vani_resume_needs_prepare(SND_PCM_STATE_PREPARED);
+    var draining: bool = _vani_resume_needs_prepare(SND_PCM_STATE_DRAINING);
+    var paused: bool = _vani_resume_needs_prepare(SND_PCM_STATE_PAUSED);
+    assert(!running, "RUNNING was never suspended: no prepare");
+    assert(!prepared, "PREPARED: no prepare (it would drop queued frames)");
+    assert(!draining, "DRAINING: no prepare (-EBUSY)");
+    assert(!paused, "PAUSED: no prepare (it would unpause)");
+    assert(_vani_resume_needs_prepare(SND_PCM_STATE_SUSPENDED), "SUSPENDED without RESUME: prepare");
+    assert(_vani_resume_needs_prepare(SND_PCM_STATE_XRUN), "XRUN: prepare");
+    assert(_vani_resume_needs_prepare(SND_PCM_STATE_SETUP), "SETUP: prepare");
+    assert(_vani_resume_needs_prepare(0 - 1), "STATUS failed: prepare (as before)");
+    return 0;
+}
+
+# R1-02: the state probe keeps -1 for an unreadable handle.
+fn test_state_probe_on_unreadable_handles() {
+    assert_eq(_vani_state_probe(0), 0 - 1, "null handle → -1");
+    var h = alloc(32);
+    store64(h, 0 - 1);
+    assert_eq(_audio_status_state(h), 0 - 1, "closed handle (fd -1) → -1, no ioctl");
+    assert_eq(_vani_state_probe(h), 0 - 1, "closed handle probes -1");
+    assert_eq(audio_get_state(h), 0 - 1, "audio_get_state keeps its -1 contract");
+    return 0;
+}
+
+# ---- raw layer ------------------------------------------------------
+
+# R1-19 / R1-52: the opens build the path on their own stack; the
+# two-digit device boundary is pinned.
+fn test_devpath_into_and_two_digit_device() {
+    var p[24];
+    memset(&p, 0xAA, 24);
+    assert_eq(_audio_devpath_into(&p, 1, 10, 112), 0, "card 1 device 10 builds");
+    assert_streq(&p, "/dev/snd/pcmC1D10p", "two-digit device encoded, not D0");
+    assert_eq(_audio_devpath_into(&p, 10, 9, 99), 0, "card 10 device 9 capture builds");
+    assert_streq(&p, "/dev/snd/pcmC10D9c", "two-digit card encoded");
+    memset(&p, 0xAA, 24);
+    assert_eq(_audio_devpath_into(&p, 100, 0, 112), 0 - 1, "card 100 refused");
+    assert_eq(load8(&p), 0xAA, "a refused path writes nothing");
+    assert_eq(_audio_devpath_into(&p, 0, 0 - 1, 99), 0 - 1, "negative device refused");
+    var a = _audio_devpath(99, 99, 112);
+    assert_streq(a, "/dev/snd/pcmC99D99p", "the allocating form still builds");
+    assert_eq(_audio_devpath(0 - 1, 0, 112), 0, "the allocating form refuses with 0");
+    memset(&p, 0xAA, 24);
+    assert_eq(_vani_ctl_path_into(&p, 10), 0, "controlC10 builds");
+    assert_streq(&p, "/dev/snd/controlC10", "control path, two digits");
+    assert_eq(_vani_ctl_path_into(&p, 100), 0 - 1, "control card 100 refused");
+    return 0;
+}
+
+# R1-26: the open keeps its errno, so a busy PCM can say DEVICE_BUSY.
+fn test_open_keeps_errno_and_names_busy() {
+    assert_eq(_audio_open_dir(100, 0, 0), 0 - 22, "out-of-range playback: -EINVAL");
+    assert_eq(_audio_open_dir(0, 100, 1), 0 - 22, "out-of-range capture: -EINVAL");
+    assert_eq(audio_open_playback(100, 0), 0, "the public open still folds to 0");
+    assert_eq(_vani_open_err_code(0 - 16), VANI_ERR_DEVICE_BUSY, "-EBUSY → DEVICE_BUSY");
+    assert_eq(_vani_open_err_code(0 - 2), VANI_ERR_DEVICE_OPEN, "-ENOENT → DEVICE_OPEN");
+    assert_eq(_vani_open_err_code(0 - 22), VANI_ERR_DEVICE_OPEN, "-EINVAL → DEVICE_OPEN");
+    var t, e = vani_open_playback(100, 0);
+    assert_eq(vani_err_code(e), VANI_ERR_DEVICE_OPEN, "bad card → DEVICE_OPEN");
+    return 0;
+}
+
+# R1-17 / R1-45: -1, not 0, marks a closed handle; fd 0 is a real
+# descriptor. The fd-0 case is the defect itself: with stdin closed,
+# open() hands out 0.
+fn test_close_marks_minus_one() {
+    var fd = sys_open("/dev/null", 1, 0);
+    assert(fd >= 0, "open /dev/null");
+    var h = alloc(32);
+    store64(h, fd);
+    store64(h + 8, 0);
+    store64(h + 16, 0);
+    store64(h + 24, 0);
+    assert_eq(audio_close(h), 0, "close");
+    assert_eq(audio_fd(h), 0 - 1, "closed handle holds -1");
+    assert(sys_fcntl(fd, AUDIO_F_GETFL, 0) < 0, "the descriptor was released");
+    assert_eq(audio_close(h), 0, "second close is a no-op");
+    var saved = sys_fcntl(0, 0, 10);   # F_DUPFD: keep a copy of stdin
+    if (saved >= 0) { sys_close(0); }
+    var z = sys_open("/dev/null", 2, 0);
+    assert_eq(z, 0, "with fd 0 free, open() returns 0");
+    var h0 = alloc(32);
+    store64(h0, z);
+    store64(h0 + 8, 0);
+    store64(h0 + 16, 0);
+    store64(h0 + 24, 0);
+    audio_close(h0);
+    assert(sys_fcntl(0, AUDIO_F_GETFL, 0) < 0, "a PCM on fd 0 is really closed");
+    assert_eq(audio_fd(h0), 0 - 1, "and marked -1");
+    if (saved >= 0) {
+        sys_dup2(saved, 0);
+        sys_close(saved);
+    }
+    var mfd = sys_open("/dev/null", 1, 0);
+    var m = alloc(16);
+    store64(m, mfd);
+    store64(m + 8, 0);
+    assert_eq(vani_mixer_close(m), 0, "mixer close");
+    assert_eq(vani_mixer_fd(m), 0 - 1, "closed mixer holds -1");
+    assert_eq(vani_mixer_close(m), 0, "second mixer close is a no-op");
+    var d = _test_bad_fd_device();
+    vani_close(d);
+    assert_eq(vani_audio_handle(d), 0, "vani_close clears the handle slot");
+    assert_eq(vani_close(d), 0, "second vani_close is a no-op");
+    return 0;
+}
+
+fn _fake_handle(rate, channels, bits): i64 {
+    var h = alloc(32);
+    store64(h, 0 - 1);
+    store64(h + 8, rate);
+    store64(h + 16, channels);
+    store64(h + 24, bits);
+    return h;
+}
+
+# R1-05 / R2-07: values past the u32 snd_interval fields, and negative
+# sizes, are refused before the ioctl. On an fd -1 handle a value that
+# reaches the ioctl answers -EBADF, not -1, so these tell the two apart.
+fn test_set_params_refuses_unencodable_values() {
+    var h = _fake_handle(48000, 2, 16);
+    var big = 4294967296;
+    assert_eq(audio_set_params_fmt(h, big, 2, SND_PCM_FORMAT_S16_LE, 0, 0), 0 - 1, "rate past u32");
+    assert_eq(audio_set_params_fmt(h, 48000, big, SND_PCM_FORMAT_S16_LE, 0, 0), 0 - 1, "channels past u32");
+    assert_eq(audio_set_params_fmt(h, 48000, 2, SND_PCM_FORMAT_S16_LE, big, 0), 0 - 1, "period past u32");
+    assert_eq(audio_set_params_fmt(h, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, big), 0 - 1, "buffer past u32");
+    assert_eq(audio_set_params_fmt(h, 48000, 2, SND_PCM_FORMAT_S16_LE, 0 - 1, 0), 0 - 1, "negative period");
+    assert_eq(audio_set_params_fmt(h, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 0 - 5), 0 - 1, "negative buffer");
+    assert_eq(audio_rate(h), 48000, "an argument refusal keeps the cached configuration");
+    assert(audio_set_params_fmt(h, 48000, 2, SND_PCM_FORMAT_S16_LE, 480, 1920) != 0 - 1,
+      "representable values reach the ioctl");
+    assert_eq(audio_can_set_params(h, big, 2, 16), 0 - 1, "can_set: rate past u32");
+    assert_eq(audio_can_set_params(h, 48000, big, 16), 0 - 1, "can_set: channels past u32");
+    return 0;
+}
+
+# R1-08: a failed HW_PARAMS the kernel answered by dropping the
+# configuration clears the cache; an argument refusal keeps it. On an
+# fd -1 handle STATUS fails too, which reads as "dropped".
+fn test_failed_hw_params_clears_dropped_cache() {
+    var dropped: bool = _audio_hw_params_dropped(0 - 1);
+    var opn: bool = _audio_hw_params_dropped(SND_PCM_STATE_OPEN);
+    var gone: bool = _audio_hw_params_dropped(SND_PCM_STATE_DISCONNECTED);
+    var setup: bool = _audio_hw_params_dropped(SND_PCM_STATE_SETUP);
+    var prep: bool = _audio_hw_params_dropped(SND_PCM_STATE_PREPARED);
+    var run: bool = _audio_hw_params_dropped(SND_PCM_STATE_RUNNING);
+    assert(dropped, "STATUS failed → dropped");
+    assert(opn, "OPEN → dropped");
+    assert(gone, "DISCONNECTED → dropped");
+    assert(!setup, "SETUP → kept (an early refusal)");
+    assert(!prep, "PREPARED → kept");
+    assert(!run, "RUNNING → kept (-EBADFD state check)");
+    var h = _fake_handle(44100, 2, 16);
+    assert(audio_set_params_fmt(h, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 0) < 0, "HW_PARAMS fails");
+    assert_eq(audio_rate(h), 0, "dropped: rate cleared");
+    assert_eq(audio_channels(h), 0, "dropped: channels cleared");
+    assert_eq(audio_bit_depth(h), 0, "dropped: depth cleared");
+    # The vani layer follows the raw cache.
+    var d = _test_bad_fd_device();
+    var dh = vani_audio_handle(d);
+    store64(dh + 8, 48000);
+    store64(dh + 16, 2);
+    store64(dh + 24, 16);
+    var fmt = vani_format_default();
+    store64(d + 24, fmt);
+    var t1, e1 = vani_configure(d, vani_format_new(0, 2, 16, SND_PCM_FORMAT_S16_LE));
+    assert_eq(vani_err_code(e1), VANI_ERR_HW_PARAMS, "rate 0 refused");
+    assert_eq(vani_format_get(d), fmt, "an argument refusal keeps the VaniFormat");
+    var t2, e2 = vani_configure(d, fmt);
+    assert_eq(vani_err_code(e2), VANI_ERR_HW_PARAMS, "the ioctl fails");
+    assert_eq(vani_format_get(d), 0, "a dropped configuration clears the VaniFormat");
+    return 0;
+}
+
+# R1-06 / R1-16: can_set answers the ioctl's own errno, and the exact-
+# format helper refuses a format vani cannot program.
+fn test_can_set_reports_errno_and_exact_format() {
+    var h = _fake_handle(0, 0, 0);
+    assert(audio_can_set_params(h, 48000, 2, 16) < 0,
+      "a refine that could not be asked is negative, not 0 (unsupported)");
+    assert_eq(_audio_can_set_params_fmt(h, 48000, 2, 99), 0, "unknown format → 0");
+    assert(_audio_can_set_params_fmt(h, 48000, 2, SND_PCM_FORMAT_FLOAT_LE) < 0,
+      "FLOAT_LE itself reaches the refine");
+    assert_eq(_audio_can_set_params_fmt(0, 48000, 2, SND_PCM_FORMAT_S16_LE), 0 - 1, "null handle");
+    return 0;
+}
+
+# R1-09 / R1-44: stop_threshold 0 is refused; avail_min 0 too.
+fn test_sw_params_refuses_zero_thresholds() {
+    var h = _fake_handle(48000, 2, 16);
+    assert_eq(audio_set_sw_params(h, 1, 0, 1), 0 - 1, "stop_threshold 0 refused");
+    assert_eq(audio_set_sw_params(h, 1, 1920, 0), 0 - 1, "avail_min 0 refused");
+    assert(audio_set_sw_params(h, 1, 1, 1) != 0 - 1, "stop_threshold 1 reaches the ioctl");
+    return 0;
+}
+
+# R1-38 / R1-42: _hwp_init_any writes every one of its 608 bytes on a
+# DIRTY buffer, and nothing past it.
+fn test_hwp_init_any_on_dirty_buffer() {
+    var hwp = alloc(HWP_SIZE + 16);
+    memset(hwp, 0xAA, HWP_SIZE + 16);
+    _hwp_init_any(hwp);
+    var bad = 0;
+    var o = 0;
+    while (o < HWP_SIZE + 16) {
+        var want = 0;
+        if (o >= HWP_MASKS_BASE) {
+            if (o < HWP_MASKS_BASE + 3 * HWP_MASK_BYTES) { want = 0xFF; }
+        }
+        if (o >= HWP_INTERVAL_BASE) {
+            if (o < HWP_INTERVAL_BASE + 12 * HWP_INTERVAL_BYTES) {
+                var io = (o - HWP_INTERVAL_BASE) % HWP_INTERVAL_BYTES;
+                if (io >= 4) {
+                    if (io < 8) { want = 0xFF; }
+                }
+            }
+        }
+        if (o >= HWP_RMASK_OFF) {
+            if (o < HWP_RMASK_OFF + 4) { want = 0xFF; }
+        }
+        if (o >= HWP_SIZE) { want = 0xAA; }
+        if (load8(hwp + o) != want) { bad = bad + 1; }
+        o = o + 1;
+    }
+    assert_eq(bad, 0, "all 608 bytes as specified, the 16 after untouched");
+    return 0;
+}
+
+# R1-30: the agnos snd_config word carries only a width and a channel
+# count; formats it cannot name, and channel counts that spill into the
+# width byte, are refused.
+fn test_agnos_fmt_word() {
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S16_LE, 2), 0x1002, "S16_LE stereo");
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S8, 1), 0x801, "S8 mono");
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S24_LE, 2), 0x1802, "S24_LE stereo");
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S32_LE, 8), 0x2008, "S32_LE 7.1");
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S16_BE, 2), 0 - 1, "S16_BE refused (was 0x1002)");
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_U8, 2), 0 - 1, "U8 refused");
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_FLOAT_LE, 2), 0 - 1, "FLOAT_LE refused");
+    assert_eq(_audio_agnos_fmt_word(99, 2), 0 - 1, "unknown format refused");
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S16_LE, 0), 0 - 1, "0 channels refused");
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S16_LE, 255), 0x10FF, "255 channels fit");
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S16_LE, 256), 0 - 1, "256 refused");
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S16_LE, 4098), 0 - 1, "4098 (0x1002) refused");
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S16_LE, 65538), 0 - 1, "65538 refused");
+    return 0;
+}
+
+# R1-41: audio_write_bytes' S24_LE stride (4 bytes, not 3) and its
+# bpf == 0 guard, pinned at the call site through the frame cap: on an
+# fd -1 handle cached 48000/2/24, 8 bytes are one frame, so 8 * MAX
+# bytes reach the ioctl and 8 * MAX + 8 do not.
+fn test_write_bytes_s24_stride_at_call_site() {
+    var h = _fake_handle(48000, 2, 24);
+    assert(audio_write_bytes(h, 0, 8 * AUDIO_FRAMES_MAX) != 0 - 1,
+      "8 * MAX bytes = MAX frames: reaches the ioctl");
+    assert_eq(audio_write_bytes(h, 0, 8 * AUDIO_FRAMES_MAX + 8), 0 - 1,
+      "one frame more is refused by the cap (a 3-byte stride would ask 33% more)");
+    var z = _fake_handle(48000, 0, 16);
+    assert_eq(audio_write_bytes(z, 0, 1024), 0 - 1, "0 channels: refused, no divide by zero");
+    assert_eq(audio_write_bytes(h, 0, 0 - 1), 0 - 1, "a negative byte count: -1, not a 0-frame write");
+    return 0;
+}
+
+# R1-43: a fixed-rate (single-point) interval clamps everything to it.
+fn test_interval_single_point_clamp() {
+    var hwp = alloc(HWP_SIZE);
+    _hwp_init_any(hwp);
+    _mk_interval(hwp, 3, 48000, 48000, SND_INTERVAL_INTEGER);
+    assert_eq(_hwp_interval_clamp(hwp, 3, 44100), 48000, "below → the one rate");
+    assert_eq(_hwp_interval_clamp(hwp, 3, 96000), 48000, "above → the one rate");
+    assert_eq(_hwp_interval_clamp(hwp, 3, 48000), 48000, "the rate itself");
+    _mk_interval(hwp, 3, 47999, 48000, SND_INTERVAL_OPENMIN);
+    assert_eq(_hwp_interval_clamp(hwp, 3, 1), 48000, "(47999, 48000] is the single point 48000");
+    return 0;
+}
+
+# R1-44: the 1.2.1 range guards on the struct writers.
+fn test_hwp_writer_range_guards() {
+    var hwp = alloc(HWP_SIZE);
+    _hwp_init_any(hwp);
+    assert_eq(_hwp_mask_set_value(hwp, 1, 256), 0 - 1, "mask bit 256 refused");
+    assert_eq(_hwp_mask_set_value(hwp, 1, 0 - 1), 0 - 1, "mask bit -1 refused");
+    assert_eq(load32(hwp + _hwp_mask_off(1)), 0xFFFFFFFF, "a refused mask write wrote nothing");
+    assert_eq(_hwp_interval_set_exact(hwp, 3, 4294967296), 0 - 1, "interval past u32 refused");
+    assert_eq(_hwp_interval_set_exact(hwp, 3, 0 - 1), 0 - 1, "negative interval refused");
+    assert_eq(_hwp_interval_max(hwp, 3), 0xFFFFFFFF, "a refused interval write wrote nothing");
+    assert_eq(_hwp_interval_set_exact(hwp, 3, 4294967295), 0, "UINT_MAX itself fits");
+    return 0;
+}
+
+# ---- device ---------------------------------------------------------
+
+# R1-01: the transfers refuse a handle of the other direction.
+fn test_transfer_refuses_wrong_direction() {
+    var dc = _test_bad_fd_device_dir(VANI_CAPTURE);
+    var dp = _test_bad_fd_device_dir(VANI_PLAYBACK);
+    var buf = alloc(64);
+    var t1, e1 = vani_play(dc, buf, 4);
+    assert_eq(vani_err_code(e1), VANI_ERR_DEVICE_INVALID, "vani_play on a capture handle refused");
+    var t2, e2 = vani_record(dp, buf, 4);
+    assert_eq(vani_err_code(e2), VANI_ERR_DEVICE_INVALID, "vani_record on a playback handle refused");
+    var t3, v3 = vani_play(dc, buf, 0);
+    assert_eq(is_ok(t3), 1, "0 frames stays the Ok(0) no-op");
+    var t4, e4 = vani_play(dp, buf, 4);
+    assert_eq(vani_err_code(e4), VANI_ERR_WRITE, "the right direction still reaches the device");
+    var t5, e5 = vani_record(dc, buf, 4);
+    assert_eq(vani_err_code(e5), VANI_ERR_READ, "capture too");
+    store64(dc + 24, vani_format_default());
+    var rb = vani_ring_new(1024);
+    vani_ring_write(rb, buf, 64);
+    var t6, e6 = vani_play_from_ring(dc, rb);
+    assert_eq(vani_err_code(e6), VANI_ERR_DEVICE_INVALID, "play_from_ring inherits the refusal");
+    assert_eq(vani_ring_used(rb), 64, "and consumes nothing");
+    store64(dp + 24, vani_format_default());
+    var rb2 = vani_ring_new(1024);
+    var t7, e7 = vani_record_to_ring(dp, rb2, 4);
+    assert_eq(vani_err_code(e7), VANI_ERR_DEVICE_INVALID, "record_to_ring inherits it");
+    assert_eq(vani_ring_used(rb2), 0, "and pushes nothing");
+    return 0;
+}
+
+# R1-03: the casual preset starts capture on the first read.
+fn test_casual_start_threshold_by_direction() {
+    assert_eq(_vani_casual_start_threshold(VANI_CAPTURE, 768), 1, "capture: 1");
+    assert_eq(_vani_casual_start_threshold(VANI_PLAYBACK, 768), 1536, "playback: 2 periods");
+    return 0;
+}
+
+# R4-01: an over-cap request is a short transfer, not a refusal.
+fn test_xfer_frames_capped_not_refused() {
+    assert_eq(_vani_xfer_frames(AUDIO_FRAMES_MAX + 1), AUDIO_FRAMES_MAX, "over-cap → the cap");
+    assert_eq(_vani_xfer_frames(AUDIO_FRAMES_MAX), AUDIO_FRAMES_MAX, "the cap itself unchanged");
+    assert_eq(_vani_xfer_frames(4096), 4096, "a normal count unchanged");
+    return 0;
+}
+
+# R2-14 / R5-01: the scratch is owned by the device — grown by powers
+# of two, the outgrown buffer and (at close) the last one given back.
+fn test_device_scratch_owned_and_released() {
+    var d = alloc(64);
+    memset(d, 0, 64);
+    var a = _vani_device_scratch(d, 1000);
+    assert_eq(load64(d + 56), 1024, "1000 rounds up to 1024");
+    assert_eq(_vani_device_scratch(d, 1024), a, "a fitting ask reuses it");
+    var c = _vani_device_scratch(d, 1500);
+    assert_eq(load64(d + 56), 2048, "1500 grows to 2048");
+    assert(c != a, "a new buffer");
+    # (A poisoned freelist — a debug mode — quarantines frees, so reuse
+    # is observable only without it.)
+    if (fl_poison_active() == 0) {
+        assert_eq(fl_alloc(1024), a, "the outgrown buffer went back to the allocator");
+    }
+    vani_close(d);
+    assert_eq(load64(d + 48), 0, "close clears the scratch slot");
+    assert_eq(load64(d + 56), 0, "and its capacity");
+    if (fl_poison_active() == 0) {
+        assert_eq(fl_alloc(2048), c, "the closed device's scratch went back too");
+    }
+    return 0;
+}
+
+# R3-01: a HW_PARAMS re-run behind the VaniFormat's back (raw handle
+# cache disagreeing with +24) stops the ring transfers before they size
+# a buffer for the wrong frame.
+fn test_ring_refuses_kernel_format_mismatch() {
+    var d = _test_bad_fd_device();
+    store64(d + 24, vani_format_default());        # 4 bytes / frame
+    var h = vani_audio_handle(d);
+    store64(h + 16, 1);
+    store64(h + 24, 16);                           # kernel: 2 bytes / frame
+    assert_eq(_vani_device_kernel_bpf(d), 2, "kernel bpf from the raw cache");
+    var rb = vani_ring_new(1024);
+    vani_ring_write(rb, alloc(64), 64);
+    var t1, e1 = vani_play_from_ring(d, rb);
+    assert_eq(vani_err_code(e1), VANI_ERR_FORMAT_UNSUPPORTED, "mismatch refused");
+    assert(vani_err_detail(e1) != 0, "with a detail naming it");
+    assert_eq(vani_ring_used(rb), 64, "nothing consumed");
+    var dc = _test_bad_fd_device_dir(VANI_CAPTURE);
+    store64(dc + 24, vani_format_default());
+    var hc = vani_audio_handle(dc);
+    store64(hc + 16, 2);
+    store64(hc + 24, 32);                          # kernel: 8 bytes / frame
+    var rb2 = vani_ring_new(1024);
+    var t2, e2 = vani_record_to_ring(dc, rb2, 16);
+    assert_eq(vani_err_code(e2), VANI_ERR_FORMAT_UNSUPPORTED, "capture mismatch refused");
+    store64(h + 16, 2);                            # agree again
+    var t3, e3 = vani_play_from_ring(d, rb);
+    assert_eq(vani_err_code(e3), VANI_ERR_WRITE, "agreeing caches reach the device");
+    store64(h + 24, 24);
+    assert_eq(_vani_device_kernel_bpf(d), 8, "S24_LE stereo is 8 bytes / frame");
+    return 0;
+}
+
+# R1-04 / R2-02 / R2-10 / R2-06: negotiate's pure helpers.
+fn test_negotiate_helpers() {
+    assert_eq(_vani_pick_nearest(48000, 96000, 44100), 44100, "the nearer one");
+    assert_eq(_vani_pick_nearest(3, 4, 2), 4, "a tie goes up");
+    assert_eq(_vani_pick_nearest(5, 0 - 1, 4), 4, "only down");
+    assert_eq(_vani_pick_nearest(5, 6, 0 - 1), 6, "only up");
+    assert_eq(_vani_pick_nearest(5, 0 - 1, 0 - 1), 0 - 1, "neither");
+    var hwp = alloc(HWP_SIZE);
+    assert_eq(_vani_interval_set_range(hwp, 2, 0 - 1, 4), 0 - 1, "range lo < 0 refused");
+    assert_eq(_vani_interval_set_range(hwp, 2, 0, 4294967296), 0 - 1, "range hi past u32 refused");
+    assert_eq(_vani_interval_set_range(hwp, 2, 5, 4), 0 - 1, "inverted range refused");
+    assert_eq(_vani_refine_box_fill(hwp, SND_PCM_FORMAT_S16_LE, 2, 2, 48000, 48000), 0, "box fills");
+    var fmt_mask = SNDRV_PCM_HW_PARAM_FORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK;
+    var acc_mask = SNDRV_PCM_HW_PARAM_ACCESS - SNDRV_PCM_HW_PARAM_FIRST_MASK;
+    assert_eq(load32(hwp + _hwp_mask_off(fmt_mask)), 4, "FORMAT = S16_LE only (bit 2)");
+    assert_eq(load32(hwp + _hwp_mask_off(acc_mask)), 8, "ACCESS = RW_INTERLEAVED only (bit 3)");
+    var chs = SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+    var rts = SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+    assert_eq(_hwp_interval_min(hwp, chs), 2, "CHANNELS = [2, 2]");
+    assert_eq(_hwp_interval_max(hwp, chs), 2, "CHANNELS max");
+    assert_eq(_hwp_interval_min(hwp, rts), 48000, "RATE = [48000, 48000]");
+    assert_eq(_vani_refine_box_fill(hwp, 300, 2, 2, 48000, 48000), 0 - 1, "format past the mask refused");
+    # A refine that cannot be asked (fd -1: -EBADF natively, -ENOTTY under
+    # qemu-user, which checks the request first) aborts the walk with its
+    # own errno — only -EINVAL means "not accepted" (1.3.1, #34).
+    var nc = _vani_near_channels(0 - 1, hwp, SND_PCM_FORMAT_S16_LE, 3);
+    assert(nc < 0, "an unaskable refine ends the channel walk");
+    assert(nc != 0 - 22, "with its own errno, not 'not accepted'");
+    var nr = _vani_near_rate(0 - 1, hwp, SND_PCM_FORMAT_S16_LE, 2, 88200);
+    assert(nr < 0, "and the rate walk");
+    assert(nr != 0 - 22, "with its errno");
+    assert_eq(_vani_refine_box(0 - 1, hwp, 300, 2, 2, 48000, 48000), 0 - 22,
+      "a box that does not fit its fields reads as not accepted");
+    var t1, e1 = _vani_refine_err(0 - 77);
+    assert_eq(vani_err_code(e1), VANI_ERR_HW_PARAMS, "-EBADFD → HW_PARAMS");
+    assert(vani_err_detail(e1) != 0, "naming the state precondition");
+    var t2, e2 = _vani_refine_err(0 - 16);
+    assert(vani_err_detail(e2) != 0, "-EBUSY named too");
+    var t3, e3 = _vani_refine_err(0 - 19);
+    assert_eq(vani_err_code(e3), VANI_ERR_DISCONNECTED, "-ENODEV → DISCONNECTED");
+    var t4, e4 = _vani_refine_err(0 - 9);
+    assert_eq(vani_err_code(e4), VANI_ERR_HW_PARAMS, "anything else → plain HW_PARAMS");
+    assert_eq(vani_err_detail(e4), 0, "with no detail");
+    return 0;
+}
+
+# R2-10 / R1-48: the pick on a hand-built refined struct, every arm.
+fn test_negotiate_pick_names_the_dimension() {
+    var hwp = alloc(HWP_SIZE);
+    var chs = SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+    var rts = SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+    var fmt_mask = SNDRV_PCM_HW_PARAM_FORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK;
+    _hwp_init_any(hwp);
+    _mk_interval(hwp, chs, 1, 8, SND_INTERVAL_EMPTY);
+    var t1, e1 = _vani_negotiate_pick(hwp, vani_format_default());
+    assert_eq(vani_err_code(e1), VANI_ERR_CHANNELS_UNSUPPORTED, "empty CHANNELS → CHANNELS_UNSUPPORTED");
+    _hwp_init_any(hwp);
+    _mk_interval(hwp, rts, 8000, 48000, SND_INTERVAL_EMPTY);
+    var t2, e2 = _vani_negotiate_pick(hwp, vani_format_default());
+    assert_eq(vani_err_code(e2), VANI_ERR_RATE_UNSUPPORTED, "empty RATE → RATE_UNSUPPORTED");
+    _hwp_init_any(hwp);
+    _hwp_mask_set_value(hwp, fmt_mask, 200);       # only a bit vani cannot program
+    var t3, e3 = _vani_negotiate_pick(hwp, vani_format_default());
+    assert_eq(vani_err_code(e3), VANI_ERR_FORMAT_UNSUPPORTED, "no usable format → FORMAT_UNSUPPORTED");
+    _hwp_init_any(hwp);
+    _mk_interval(hwp, chs, 1, 8, SND_INTERVAL_INTEGER);
+    _mk_interval(hwp, rts, 44100, 192000, SND_INTERVAL_INTEGER);
+    _hwp_mask_set_value(hwp, fmt_mask, SND_PCM_FORMAT_S16_LE);
+    var t4, f4 = _vani_negotiate_pick(hwp, vani_format_new(8000, 12, 32, SND_PCM_FORMAT_S32_LE));
+    assert_eq(is_ok(t4), 1, "a usable struct picks");
+    assert_eq(vani_format_rate(f4), 44100, "rate clamped up into the hull");
+    assert_eq(vani_format_channels(f4), 8, "channels clamped down into the hull");
+    assert_eq(vani_format_alsa(f4), SND_PCM_FORMAT_S16_LE, "the only format offered");
+    assert_eq(vani_format_bit_depth(f4), 16, "with its width");
+    return 0;
+}
+
+# R1-07 / R1-48: the preferred format counts only when vani can program
+# it, and the quality ladder is pinned rung by rung.
+fn test_negotiate_format_pick_gate_and_ladder() {
+    var hwp = alloc(HWP_SIZE);
+    var fm = SNDRV_PCM_HW_PARAM_FORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK;
+    var w0 = hwp + _hwp_mask_off(fm);
+    memset(hwp, 0, HWP_SIZE);
+    store32(w0 + 4, 1);                             # bit 32 (S24_3LE): not programmable
+    store32(w0, 4);                                 # bit 2 (S16_LE)
+    assert_eq(_negotiate_format_pick(hwp, 32), SND_PCM_FORMAT_S16_LE,
+      "an unprogrammable preference walks instead (was 32)");
+    memset(hwp, 0, HWP_SIZE);
+    store32(w0 + 12, 0xFFFFFFFF);                   # bits 96..127: never refined by the kernel
+    assert_eq(_negotiate_format_pick(hwp, 100), 0 - 1, "bits >= 64 are never picked");
+    memset(hwp, 0, HWP_SIZE);
+    store32(w0, 2);                                 # U8
+    assert_eq(_negotiate_format_pick(hwp, 99), SND_PCM_FORMAT_U8, "U8 rung");
+    store32(w0, 3);                                 # S8 + U8
+    assert_eq(_negotiate_format_pick(hwp, 99), SND_PCM_FORMAT_S8, "S8 over U8");
+    store32(w0, 7);                                 # S16_LE + S8 + U8
+    assert_eq(_negotiate_format_pick(hwp, 99), SND_PCM_FORMAT_S16_LE, "S16 over S8");
+    store32(w0, 7 | 64);                            # + S24_LE (bit 6)
+    assert_eq(_negotiate_format_pick(hwp, 99), SND_PCM_FORMAT_S24_LE, "S24 over S16");
+    store32(w0, 7 | 64 | 1024);                     # + S32_LE (bit 10)
+    assert_eq(_negotiate_format_pick(hwp, 99), SND_PCM_FORMAT_S32_LE, "S32 over S24");
+    store32(w0, 7 | 64 | 1024 | 16384);             # + FLOAT_LE (bit 14)
+    assert_eq(_negotiate_format_pick(hwp, SND_PCM_FORMAT_FLOAT_LE), SND_PCM_FORMAT_FLOAT_LE,
+      "a programmable preference wins over the ladder");
+    return 0;
+}
+
+# ---- transfers + ring ------------------------------------------------
+
+# R1-22: a request for no frames is Ok(0) on a ring with room; a ring
+# that cannot take a frame is BUFFER_FULL whatever was asked for.
+fn test_record_to_ring_zero_request() {
+    var dc = _test_bad_fd_device_dir(VANI_CAPTURE);
+    store64(dc + 24, vani_format_default());
+    var rb = vani_ring_new(256);
+    var t1, v1 = vani_record_to_ring(dc, rb, 0);
+    assert_eq(is_ok(t1), 1, "0 frames on an empty ring: Ok");
+    assert_eq(v1, 0, "Ok(0)");
+    var t2, v2 = vani_record_to_ring(dc, rb, 0 - 5);
+    assert_eq(is_ok(t2), 1, "negative frames: Ok(0) too");
+    vani_ring_write(rb, alloc(256), 256);
+    var t3, e3 = vani_record_to_ring(dc, rb, 0);
+    assert_eq(vani_err_code(e3), VANI_ERR_BUFFER_FULL, "full ring + 0: BUFFER_FULL");
+    var t4, e4 = vani_record_to_ring(dc, rb, 4);
+    assert_eq(vani_err_code(e4), VANI_ERR_BUFFER_FULL, "full ring + 4: BUFFER_FULL");
+    return 0;
+}
+
+# R1-28: no unsigned AlsaFormat is wider than 8 bits.
+fn test_alsa_for_refuses_wide_unsigned() {
+    assert_eq(vani_alsa_for(16, 0), 0 - 1, "U16 refused (was S16_LE)");
+    assert_eq(vani_alsa_for(24, 0), 0 - 1, "U24 refused (was S24_LE)");
+    assert_eq(vani_alsa_for(32, 0), 0 - 1, "U32 refused (was S32_LE)");
+    assert_eq(vani_alsa_for(16, 1), SND_PCM_FORMAT_S16_LE, "S16 unchanged");
+    assert_eq(vani_alsa_for(8, 0), SND_PCM_FORMAT_U8, "U8 unchanged");
+    return 0;
+}
+
+# R2-15: a null ring is empty, full and inert — never a fault.
+fn test_ring_null_is_inert() {
+    assert_eq(vani_ring_buf(0), 0, "buf(0)");
+    assert_eq(vani_ring_size(0), 0, "size(0)");
+    assert_eq(vani_ring_mask(0), 0, "mask(0)");
+    assert_eq(vani_ring_wpos(0), 0, "wpos(0)");
+    assert_eq(vani_ring_rpos(0), 0, "rpos(0)");
+    assert_eq(vani_ring_used(0), 0, "used(0)");
+    assert_eq(vani_ring_free(0), 0, "free(0)");
+    var e: bool = vani_ring_is_empty(0);
+    var f: bool = vani_ring_is_full(0);
+    assert(e, "is_empty(0)");
+    assert(f, "is_full(0)");
+    var buf = alloc(16);
+    assert_eq(vani_ring_write(0, buf, 16), 0, "write(0) moves nothing");
+    assert_eq(vani_ring_read(0, buf, 16), 0, "read(0) moves nothing");
+    assert_eq(_vani_ring_peek(0, buf, 16), 0, "peek(0) moves nothing");
+    assert_eq(_vani_ring_advance(0, 16), 0, "advance(0) moves nothing");
+    assert_eq(vani_ring_reset(0), 0, "reset(0) is a no-op");
+    return 0;
+}
+
+# R1-20: the word copy, pinned exactly. A hand-built 64-byte ring sits
+# between 16-byte guards; for start offsets around every word boundary
+# and every length 1..64, write / peek / read must move exactly the
+# right bytes, wrap correctly, and never touch a guard. Through 1.3.0
+# the byte loop was unprotected: an off-by-one in a run bound passed.
+fn test_ring_copy_runs_exact() {
+    var mem = alloc(16 + 64 + 16);
+    var rb = alloc(40);
+    var src = alloc(64);
+    # dst sits between guards too (1.3.1 review, #55): a peek or read that
+    # writes one byte past its count must show.
+    var dstm = alloc(16 + 64 + 16);
+    var dst = dstm + 16;
+    var starts = alloc(80);
+    store64(starts, 0);   store64(starts + 8, 1);   store64(starts + 16, 7);
+    store64(starts + 24, 8); store64(starts + 32, 9); store64(starts + 40, 31);
+    store64(starts + 48, 56); store64(starts + 56, 57); store64(starts + 64, 63);
+    store64(starts + 72, 60);
+    var bad = 0;
+    var si = 0;
+    while (si < 10) {
+        var s = load64(starts + si * 8);
+        var n = 1;
+        while (n <= 64) {
+            memset(mem, 0xEE, 16 + 64 + 16);
+            memset(mem + 16, 0, 64);
+            store64(rb, mem + 16);
+            store64(rb + 8, 64);
+            store64(rb + 16, 63);
+            store64(rb + 24, s + 192);   # three laps in
+            store64(rb + 32, s + 192);
+            var i = 0;
+            while (i < n) {
+                store8(src + i, (i * 7 + s + 1) & 255);
+                i = i + 1;
+            }
+            if (vani_ring_write(rb, src, n) != n) { bad = bad + 1; }
+            i = 0;
+            while (i < n) {
+                if (load8(mem + 16 + ((s + i) & 63)) != load8(src + i)) { bad = bad + 1; }
+                i = i + 1;
+            }
+            i = 0;
+            while (i < 16) {
+                if (load8(mem + i) != 0xEE) { bad = bad + 1; }
+                if (load8(mem + 80 + i) != 0xEE) { bad = bad + 1; }
+                i = i + 1;
+            }
+            memset(dstm, 0xEE, 16 + 64 + 16);
+            if (_vani_ring_peek(rb, dst, n) != n) { bad = bad + 1; }
+            if (vani_ring_used(rb) != n) { bad = bad + 1; }
+            i = n;
+            while (i < 64 + 16) {
+                if (load8(dst + i) != 0xEE) { bad = bad + 1; }
+                i = i + 1;
+            }
+            memset(dstm, 0xEE, 16 + 64 + 16);
+            if (vani_ring_read(rb, dst, n) != n) { bad = bad + 1; }
+            i = 0;
+            while (i < n) {
+                if (load8(dst + i) != load8(src + i)) { bad = bad + 1; }
+                i = i + 1;
+            }
+            i = 0 - 16;
+            while (i < 0) {
+                if (load8(dst + i) != 0xEE) { bad = bad + 1; }
+                i = i + 1;
+            }
+            i = n;
+            while (i < 64 + 16) {
+                if (load8(dst + i) != 0xEE) { bad = bad + 1; }
+                i = i + 1;
+            }
+            if (vani_ring_used(rb) != 0) { bad = bad + 1; }
+            n = n + 1;
+        }
+        si = si + 1;
+    }
+    assert_eq(bad, 0, "640 (offset, length) cases: exact bytes, exact wrap, all guards intact");
+    return 0;
+}
+
+# R1-37: the in-place runs the transfers hand the kernel.
+fn test_ring_in_place_runs() {
+    var rb = vani_ring_new(64);
+    var buf = vani_ring_buf(rb);
+    vani_ring_write(rb, alloc(40), 40);
+    assert_eq(_vani_ring_read_ptr(rb, 40), buf, "a contiguous used run: in place");
+    assert_eq(_vani_ring_read_ptr(rb, 41), 0, "more than is used: no run");
+    assert_eq(_vani_ring_write_ptr(rb, 24), buf + 40, "the free run after it");
+    assert_eq(_vani_ring_write_ptr(rb, 25), 0, "more than is free: no run");
+    vani_ring_read(rb, alloc(40), 40);
+    vani_ring_write(rb, alloc(40), 40);             # wraps: 24 at the end, 16 at the start
+    assert_eq(_vani_ring_read_ptr(rb, 40), 0, "a used run that wraps: no run");
+    assert_eq(_vani_ring_read_ptr(rb, 24), buf + 40, "its first part is a run");
+    assert_eq(_vani_ring_commit(rb, 100), 24, "commit clamps to the free space");
+    var rw = vani_ring_new(64);
+    vani_ring_write(rw, alloc(40), 40);
+    vani_ring_read(rw, alloc(40), 40);              # rpos = wpos = 40: 64 free, wrapping
+    assert_eq(_vani_ring_write_ptr(rw, 32), 0, "a free run that wraps: no run (READI would overrun)");
+    assert_eq(_vani_ring_write_ptr(rw, 24), vani_ring_buf(rw) + 40, "its first part is a run");
+    assert_eq(vani_ring_is_full(rb), 1, "and the ring is then full, not past it");
+    # play_from_ring hands a contiguous run straight over: no scratch.
+    var d = _test_bad_fd_device();
+    store64(d + 24, vani_format_default());
+    var rc = vani_ring_new(64);
+    vani_ring_write(rc, alloc(32), 32);
+    var t1, e1 = vani_play_from_ring(d, rc);
+    assert_eq(load64(d + 48), 0, "a contiguous run used no scratch");
+    vani_ring_read(rc, alloc(32), 32);
+    vani_ring_write(rc, alloc(48), 48);             # wraps
+    var t2, e2 = vani_play_from_ring(d, rc);
+    assert(load64(d + 48) != 0, "a run that wraps goes through the scratch");
+    assert_eq(vani_ring_used(rc), 48, "an Err consumes nothing (H-2, at the wrapper)");
+    return 0;
+}
+
+# R1-51 / R4-04: reset after reads; negative lengths; the predicates one
+# byte off each end.
+fn test_ring_edges_131() {
+    var rb = vani_ring_new(16);
+    var buf = alloc(16);
+    vani_ring_write(rb, buf, 10);
+    vani_ring_read(rb, buf, 6);
+    vani_ring_reset(rb);
+    assert_eq(vani_ring_used(rb), 0, "reset after reads: empty");
+    assert_eq(vani_ring_free(rb), 16, "reset after reads: all free");
+    assert_eq(vani_ring_wpos(rb), 0, "wpos back to 0");
+    assert_eq(vani_ring_rpos(rb), 0, "rpos back to 0");
+    assert_eq(vani_ring_write(rb, buf, 0 - 4), 0, "negative write moves nothing");
+    assert_eq(vani_ring_read(rb, buf, 0 - 4), 0, "negative read moves nothing");
+    assert_eq(_vani_ring_advance(rb, 0 - 4), 0, "negative advance moves nothing");
+    vani_ring_write(rb, buf, 1);
+    var e1: bool = vani_ring_is_empty(rb);
+    var f1: bool = vani_ring_is_full(rb);
+    assert(!e1, "used 1: not empty");
+    assert(!f1, "used 1: not full");
+    vani_ring_write(rb, buf, 14);
+    var f15: bool = vani_ring_is_full(rb);
+    assert(!f15, "used size-1: not full");
+    vani_ring_write(rb, buf, 1);
+    var f16: bool = vani_ring_is_full(rb);
+    assert(f16, "used size: full");
+    return 0;
+}
+
+# ---- mixer ----------------------------------------------------------
+
+# R1-11: round to nearest both ways; raw -> percent -> raw is stable.
+fn test_mixer_percent_mapping() {
+    assert_eq(_vani_mixer_pct_to_raw(0, 87, 50), 44, "0..87: 50% → 44 (was 43)");
+    assert_eq(_vani_mixer_raw_to_pct(0, 87, 44), 51, "44 → 51%");
+    assert_eq(_vani_mixer_pct_to_raw(0, 87, 51), 44, "and back to 44: stable");
+    assert_eq(_vani_mixer_raw_to_pct(0, 87, 43), 49, "43 → 49%");
+    assert_eq(_vani_mixer_pct_to_raw(0, 87, 49), 43, "49% → 43, not 42: no drain");
+    assert_eq(_vani_mixer_pct_to_raw(0 - 10239, 0, 50), 0 - 5119, "a dB range: -5119");
+    assert_eq(_vani_mixer_raw_to_pct(0 - 10239, 0, 0 - 5119), 50, "and back to 50%");
+    assert_eq(_vani_mixer_pct_to_raw(3, 90, 0), 3, "0% is min");
+    assert_eq(_vani_mixer_pct_to_raw(3, 90, 100), 90, "100% is max");
+    assert_eq(_vani_mixer_raw_to_pct(3, 90, 0), 0, "below min reads 0%");
+    assert_eq(_vani_mixer_raw_to_pct(3, 90, 200), 100, "above max reads 100%");
+    assert_eq(_vani_mixer_raw_to_pct(5, 5, 5), 0, "a one-value range reads 0%");
+    var spans = alloc(88);
+    store64(spans, 1);     store64(spans + 8, 2);   store64(spans + 16, 3);
+    store64(spans + 24, 7); store64(spans + 32, 31); store64(spans + 40, 87);
+    store64(spans + 48, 100); store64(spans + 56, 127); store64(spans + 64, 255);
+    store64(spans + 72, 1000); store64(spans + 80, 65535);
+    var drift = 0;
+    var exact = 0;
+    var si = 0;
+    while (si < 11) {
+        var span = load64(spans + si * 8);
+        var r = 0;
+        while (r <= span) {
+            var r2 = _vani_mixer_pct_to_raw(0, span, _vani_mixer_raw_to_pct(0, span, r));
+            var r3 = _vani_mixer_pct_to_raw(0, span, _vani_mixer_raw_to_pct(0, span, r2));
+            if (r3 != r2) { drift = drift + 1; }
+            if (span < 100) {
+                if (r2 != r) { exact = exact + 1; }
+            }
+            r = r + 1;
+            if (span > 1000) { r = r + 97; }
+        }
+        si = si + 1;
+    }
+    assert_eq(drift, 0, "read-then-write-back is stable after one step on every range");
+    assert_eq(exact, 0, "and exact on every range narrower than 100 steps");
+    return 0;
+}
+
+# The kernel's step test, computed independently of vani's lattice:
+# (u64)v % step, with 2^64 mod step found by doubling 64 times.
+fn _t_kernel_step_ok(v, step): bool {
+    if (step <= 1) { return true; }
+    if (v >= 0) { return (v % step) == 0; }
+    var w = 1;
+    var i = 0;
+    while (i < 64) {
+        w = (w * 2) % step;
+        i = i + 1;
+    }
+    var r = v % step;
+    if (r < 0) { r = r + step; }
+    return ((w + r) % step) == 0;
+}
+
+# R1-12 / R1-11 (1.3.1 second pass): set_volume writes only values the
+# kernel accepts — (u64)v % step == 0, which for v < 0 is not "a multiple
+# of step" unless step is a power of two — and maps percent onto their
+# index, so set(get()) settles after one cycle. The first 1.3.1 draft
+# snapped a rounded value to the nearest multiple and climbed a step per
+# cycle on some elements (0..201 step 2 from 100 to 200).
+fn test_mixer_lattice() {
+    var lat[48];
+    assert_eq(_vani_mixer_lattice(&lat, 0, 100, 5), 21, "0..100 step 5: 21 values");
+    assert_eq(_vani_mixer_lat_value(&lat, 0), 0, "first 0");
+    assert_eq(_vani_mixer_lat_value(&lat, 20), 100, "last 100");
+    assert_eq(_vani_mixer_pct_to_value(&lat, 50), 50, "50% → 50");
+    assert_eq(_vani_mixer_lattice(&lat, 0 - 100, 0, 5), 21, "-100..0 step 5: 20 below 0 + 0");
+    assert_eq(_vani_mixer_lat_value(&lat, 0), 0 - 96, "lowest accepted is -96, not -100");
+    assert_eq(_vani_mixer_lat_value(&lat, 19), 0 - 1, "highest below 0 is -1");
+    assert_eq(_vani_mixer_lat_value(&lat, 20), 0, "then 0");
+    assert_eq(_vani_mixer_lattice(&lat, 0 - 12, 0 - 6, 4), 2, "-12..-6 step 4: -12, -8");
+    assert_eq(_vani_mixer_lat_value(&lat, 1), 0 - 8, "never -4 (outside the range)");
+    assert_eq(_vani_mixer_lattice(&lat, 1, 100, 5), 20, "1..100 step 5: 5..100");
+    assert_eq(_vani_mixer_pct_to_value(&lat, 0), 5, "0% → 5, never 0 (below min)");
+    assert_eq(_vani_mixer_lattice(&lat, 0 - 10, 10, 3), 8, "-10..10 step 3: -10 -7 -4 -1 0 3 6 9");
+    assert_eq(_vani_mixer_lat_value(&lat, 3), 0 - 1, "the kernel's negative residue");
+    assert_eq(_vani_mixer_lat_value(&lat, 4), 0, "then 0");
+    assert_eq(_vani_mixer_lattice(&lat, 0, 100, 500), 1, "step wider than the span: one value");
+    assert_eq(_vani_mixer_lattice(&lat, 5, 9, 10), 0, "no accepted value in 5..9 step 10");
+    assert_eq(_vani_mixer_lattice(&lat, 0, 87, 0), 88, "no step: every value");
+    assert_eq(_vani_mixer_pct_to_value(&lat, 50), 44, "and the 1.3.1 rounding");
+    assert_eq(_vani_mixer_lattice(&lat, 0, 201, 2), 101, "0..201 step 2: 0..200");
+    assert_eq(_vani_mixer_value_to_pct(&lat, 0, 201, 100), 50, "raw 100 reads 50%");
+    assert_eq(_vani_mixer_pct_to_value(&lat, 50), 100, "and 50% writes 100 back (no creep)");
+    # The sweep: every percent writes an accepted value inside the range,
+    # and set(get(v)) is stable after one cycle from every start value.
+    var mins = alloc(40);
+    store64(mins, 0); store64(mins + 8, 1); store64(mins + 16, 3);
+    store64(mins + 24, 0 - 100); store64(mins + 32, 0 - 13);
+    var spans = alloc(32);
+    store64(spans, 20); store64(spans + 8, 87); store64(spans + 16, 201); store64(spans + 24, 700);
+    var steps = alloc(72);
+    store64(steps, 1); store64(steps + 8, 2); store64(steps + 16, 3); store64(steps + 24, 4);
+    store64(steps + 32, 5); store64(steps + 40, 8); store64(steps + 48, 10);
+    store64(steps + 56, 16); store64(steps + 64, 25);
+    var bad = 0;
+    var mi = 0;
+    while (mi < 5) {
+        var si = 0;
+        while (si < 4) {
+            var ti = 0;
+            while (ti < 9) {
+                var lo = load64(mins + mi * 8);
+                var hi = lo + load64(spans + si * 8);
+                var st = load64(steps + ti * 8);
+                if (_vani_mixer_lattice(&lat, lo, hi, st) > 0) {
+                    var p = 0;
+                    while (p <= 100) {
+                        var w = _vani_mixer_pct_to_value(&lat, p);
+                        if (w < lo) { bad = bad + 1; }
+                        if (w > hi) { bad = bad + 1; }
+                        if (!_t_kernel_step_ok(w, st)) { bad = bad + 1; }
+                        p = p + 1;
+                    }
+                    var r = lo;
+                    while (r <= hi) {
+                        var v1 = _vani_mixer_pct_to_value(&lat, _vani_mixer_value_to_pct(&lat, lo, hi, r));
+                        var v2 = _vani_mixer_pct_to_value(&lat, _vani_mixer_value_to_pct(&lat, lo, hi, v1));
+                        if (v2 != v1) { bad = bad + 1; }
+                        r = r + 1;
+                    }
+                }
+                ti = ti + 1;
+            }
+            si = si + 1;
+        }
+        mi = mi + 1;
+    }
+    assert_eq(bad, 0, "180 shapes: accepted, in range, and set(get()) settles in one cycle");
+    return 0;
+}
+
+# R1-58: ranges the math cannot use are refused, never divided by.
+fn test_mixer_range_guard() {
+    var lmax = 9223372036854775807;
+    var lmin = 0 - 9223372036854775807 - 1;
+    var ok: bool = _vani_mixer_range_ok(0, 87);
+    var inv: bool = _vani_mixer_range_ok(5, 4);
+    var wrap: bool = _vani_mixer_range_ok(lmin, lmax);
+    var cap: bool = _vani_mixer_range_ok(0, VANI_MIXER_MAX_SPAN);
+    var over: bool = _vani_mixer_range_ok(0, VANI_MIXER_MAX_SPAN + 1);
+    assert(ok, "0..87 usable");
+    assert(!inv, "inverted refused");
+    assert(!wrap, "a span that wraps refused");
+    assert(cap, "2^56 itself usable");
+    assert(!over, "past 2^56 refused");
+    assert_eq(_vani_mixer_raw_to_pct(lmin, lmax, 0), 0, "LONG_MIN..LONG_MAX: 0%, no SIGFPE");
+    assert_eq(_vani_mixer_pct_to_raw(lmin, lmax, 50), lmin, "and min, never a wrapped target");
+    # The rows above happen to give the same answer without the guard
+    # (raw 0 makes the trap's numerator 0). These do not: unguarded, the
+    # first divides LONG_MIN by -1 (SIGFPE on x86_64), the second wraps,
+    # and the inverted extreme range's span wraps to 1 (1.3.1 review, #56).
+    assert_eq(_vani_mixer_raw_to_pct(lmin, lmax, 0 - 6917529027641081856), 0,
+      "a raw that makes the numerator LONG_MIN: 0%, no trap");
+    assert_eq(_vani_mixer_pct_to_raw(0, lmax, 33), 0, "0..LONG_MAX at 33%: min, no wrap");
+    var xinv: bool = _vani_mixer_range_ok(lmax, lmin);
+    assert(!xinv, "LONG_MAX..LONG_MIN refused (its span wraps to 1)");
+    return 0;
+}
+
+# R1-18 / R2-12 / R1-57: mute input, the disconnect mapping, and which
+# listed elements a name call reaches.
+fn test_mixer_mute_errno_and_addressing() {
+    var m = alloc(16);
+    store64(m, 0 - 1);
+    store64(m + 8, 0);
+    var t1, e1 = vani_mixer_set_mute(m, "Master Playback Switch", 2);
+    assert_eq(vani_err_code(e1), VANI_ERR_MIXER_ELEM, "muted 2 refused");
+    assert_eq(vani_err_detail(e1), 0, "before any ioctl (no ELEM_INFO detail)");
+    var t2, e2 = vani_mixer_set_mute(m, "Master Playback Switch", 0 - 1);
+    assert_eq(vani_err_detail(e2), 0, "muted -1 refused before any ioctl");
+    var t3, e3 = vani_mixer_set_mute(m, "Master Playback Switch", 1);
+    assert(vani_err_detail(e3) != 0, "muted 1 reaches ELEM_INFO");
+    assert_eq(_vani_mixer_mute_to_switch(1), 0, "muted → switch off");
+    assert_eq(_vani_mixer_mute_to_switch(0), 1, "unmuted → switch on");
+    assert_eq(_vani_mixer_switch_to_mute(0), 1, "switch off → muted");
+    assert_eq(_vani_mixer_switch_to_mute(1), 0, "switch on → unmuted");
+    var t4, e4 = _vani_mixer_ioctl_err(0 - 19, "ELEM_INFO failed");
+    assert_eq(vani_err_code(e4), VANI_ERR_DISCONNECTED, "-ENODEV → DISCONNECTED");
+    assert_streq(vani_err_detail(e4), "ELEM_INFO failed", "keeping the site's detail");
+    var t5, e5 = _vani_mixer_ioctl_err(0 - 2, "ELEM_READ failed");
+    assert_eq(vani_err_code(e5), VANI_ERR_MIXER_ELEM, "anything else → MIXER_ELEM");
+    var t6, e6 = vani_mixer_get_volume(m, "Master Playback Volume");
+    assert_eq(vani_err_code(e6), VANI_ERR_MIXER_ELEM, "EBADF is not a disconnect");
+    var pids = alloc(5 * CTL_ELEM_ID_SIZE);
+    _ctl_elem_id_init(pids, SNDRV_CTL_ELEM_IFACE_MIXER, "Master Playback Volume");
+    _ctl_elem_id_init(pids + 64, SNDRV_CTL_ELEM_IFACE_MIXER, "Capture Volume");
+    store32(pids + 64 + CTL_ELEM_ID_INDEX, 1);
+    _ctl_elem_id_init(pids + 128, SNDRV_CTL_ELEM_IFACE_CARD, "Headphone Jack");
+    _ctl_elem_id_init(pids + 192, SNDRV_CTL_ELEM_IFACE_MIXER, "IEC958 Playback Switch");
+    store32(pids + 192 + CTL_ELEM_ID_DEVICE, 1);
+    _ctl_elem_id_init(pids + 256, SNDRV_CTL_ELEM_IFACE_MIXER, "PCM Playback Volume");
+    store32(pids + 256 + CTL_ELEM_ID_SUBDEVICE, 1);
+    var lh = alloc(VANI_LIST_SIZE);
+    store64(lh + VANI_LIST_COUNT, 5);
+    store64(lh + VANI_LIST_PIDS, pids);
+    store64(lh + VANI_LIST_CAPACITY, 5 * CTL_ELEM_ID_SIZE);
+    var a0: bool = _vani_mixer_list_addressable(lh, 0);
+    var a1: bool = _vani_mixer_list_addressable(lh, 1);
+    var a2: bool = _vani_mixer_list_addressable(lh, 2);
+    var a3: bool = _vani_mixer_list_addressable(lh, 3);
+    var a4: bool = _vani_mixer_list_addressable(lh, 4);
+    var a5: bool = _vani_mixer_list_addressable(lh, 5);
+    assert(a0, "MIXER index 0: a name call reaches it");
+    assert(!a1, "index 1: a name call would reach index 0 instead");
+    assert(!a2, "a CARD element: not reachable by name");
+    assert(!a3, "device 1: not reachable by name");
+    assert(!a4, "subdevice 1: not reachable by name");
+    assert(!a5, "out of range: no");
+    return 0;
+}
+
+# ---- 1.3.1 repair review: the gaps it found -------------------------
+# The repair review re-introduced each 1.3.1 defect and found these
+# repairs revertable with the suite green; each row below fails on its
+# mutant. The paths that need a kernel to answer are pinned in
+# tests/tcyr/vani_fake_kernel.tcyr; the agnos arms in tests/agnos/.
+
+# R2-04: enable() runs sakshi's clock init up front (or refuses and
+# leaves sakshi alone).
+fn test_observability_enable_primes_clock() {
+    vani_observability_disable();
+    _sk_clock_init_done = 0;
+    var er = vani_observability_enable();
+    if (er == 0) {
+        assert_eq(_sk_clock_init_done, 1, "enable() initialised sakshi's clock before any error");
+    } else {
+        assert_eq(_sk_clock_init_done, 0, "a refused enable() left sakshi's clock alone");
+    }
+    vani_observability_disable();
+    return 0;
+}
+
+# R5-03 / #44: an Err survives a refused allocation, and the device
+# wrapper closes the PCM it was handed when its own allocation fails.
+fn test_err_and_wrap_survive_refused_alloc() {
+    var fd = sys_open("/dev/null", 1, 0);
+    var h = _fake_handle(0, 0, 0);
+    store64(h, fd);
+    var keep = ALLOC_MAX;
+    ALLOC_MAX = 0;
+    var e1 = vani_err_new(VANI_ERR_MIXER_ELEM, "detail");
+    var e2 = vani_err_new(1234, 0);
+    var t3, e3 = vani_err_result_msg(VANI_ERR_HW_PARAMS, "x");
+    var tw, ew = _vani_device_wrap(h, 0, 0, VANI_PLAYBACK);
+    ALLOC_MAX = keep;
+    assert(e1 != 0, "an Err record without the heap");
+    assert_eq(vani_err_code(e1), VANI_ERR_MIXER_ELEM, "keeping its code");
+    assert_streq(vani_err_detail(e1), "detail", "and its detail");
+    assert_eq(vani_err_code(e2), 1234, "an out-of-table code too (the last slot)");
+    assert_eq(vani_err_code(e3), VANI_ERR_HW_PARAMS, "vani_err_result_msg under a refused alloc");
+    assert_eq(vani_err_code(ew), VANI_ERR_DEVICE_OPEN, "the wrapper's alloc refused: DEVICE_OPEN");
+    assert(sys_fcntl(fd, AUDIO_F_GETFL, 0) < 0, "and the PCM was closed, not left held");
+    return 0;
+}
+
+# R2-05: the open path's allocation guards.
+fn test_open_path_alloc_guards() {
+    var fd = sys_open("/dev/null", 1, 0);
+    var keep = ALLOC_MAX;
+    ALLOC_MAX = 0;
+    var r = _audio_handle_new(fd);
+    var p1 = _audio_devpath(0, 0, 112);
+    var p2 = _vani_ctl_path(0);
+    ALLOC_MAX = keep;
+    assert_eq(r, 0 - 12, "no handle: -ENOMEM");
+    assert(sys_fcntl(fd, AUDIO_F_GETFL, 0) < 0, "and the fd was released");
+    assert_eq(p1, 0, "_audio_devpath: 0, not a store through 0");
+    assert_eq(p2, 0, "_vani_ctl_path: 0");
+    return 0;
+}
+
+# R1-02 / #12: STATUS keeps its errno at the raw read; the pure mapping
+# is pinned row by row.
+fn test_status_errno_and_state_mapping() {
+    var fd = sys_open("/dev/null", 1, 0);
+    var h = _fake_handle(48000, 2, 16);
+    store64(h, fd);
+    assert_eq(_audio_status_state(h), 0 - 25, "STATUS on a non-PCM fd keeps -ENOTTY");
+    assert_eq(audio_get_state(h), 0 - 1, "audio_get_state folds it to -1");
+    assert_eq(_vani_state_probe(h), 0 - 1, "the probe maps any other errno to -1");
+    assert_eq(_vani_state_from_status(0 - 19), SND_PCM_STATE_DISCONNECTED, "-ENODEV → DISCONNECTED");
+    assert_eq(_vani_state_from_status(0 - 77), SND_PCM_STATE_DISCONNECTED, "-EBADFD → DISCONNECTED");
+    assert_eq(_vani_state_from_status(0 - 9), 0 - 1, "-EBADF → -1");
+    assert_eq(_vani_state_from_status(SND_PCM_STATE_RUNNING), SND_PCM_STATE_RUNNING, "a state passes");
+    sys_close(fd);
+    return 0;
+}
+
+# R1-26 / R1-19: the open's own errno comes through, and a failed open
+# allocates nothing (R1-15 made the Errs allocation-free, so the delta
+# is exactly 0).
+fn test_failed_open_errno_and_no_allocation() {
+    assert_eq(_audio_open_dir(99, 99, 0), 0 - 2, "no such node: -ENOENT comes through");
+    assert_eq(_audio_open_dir(99, 99, 1), 0 - 2, "capture too");
+    var u0 = alloc_used();
+    var i = 0;
+    while (i < 100) {
+        audio_open_playback(99, 99);
+        audio_open_capture(99, 99);
+        var tm, em = vani_mixer_open(99);
+        var tp, ep = vani_open_playback(99, 99);
+        i = i + 1;
+    }
+    assert_eq(alloc_used() - u0, 0, "400 failed opens allocate nothing");
+    return 0;
+}
+
+# R1-17 / #16: a control node opened as fd 0 is really closed.
+fn test_mixer_close_on_fd_zero() {
+    var saved = sys_fcntl(0, 0, 10);   # F_DUPFD: keep a copy of stdin
+    if (saved >= 0) { sys_close(0); }
+    var z = sys_open("/dev/null", 2, 0);
+    assert_eq(z, 0, "with fd 0 free, open() returns 0");
+    var m = alloc(16);
+    store64(m, z);
+    store64(m + 8, 0);
+    vani_mixer_close(m);
+    assert(sys_fcntl(0, AUDIO_F_GETFL, 0) < 0, "a control node on fd 0 is really closed");
+    assert_eq(vani_mixer_fd(m), 0 - 1, "and marked -1");
+    if (saved >= 0) {
+        sys_dup2(saved, 0);
+        sys_close(saved);
+    }
+    return 0;
+}
+
+# R1-44 / #17: bit 255 is valid, and setting it clears all eight words.
+fn test_hwp_mask_bit_255() {
+    var hwp = alloc(HWP_SIZE);
+    _hwp_init_any(hwp);
+    assert_eq(_hwp_mask_set_value(hwp, 1, 255), 0, "bit 255 accepted");
+    var w0 = hwp + _hwp_mask_off(1);
+    var nz = 0;
+    var w = 0;
+    while (w < 7) {
+        if (load32(w0 + w * 4) != 0) { nz = nz + 1; }
+        w = w + 1;
+    }
+    assert_eq(nz, 0, "words 0..6 cleared");
+    assert_eq(load32(w0 + 28), 2147483648, "word 7 holds bit 31 only");
+    return 0;
+}
+
+# R1-20 / #54: a header whose counters disagree (a reset racing a
+# write, a corrupted struct) gives in-bounds garbage, never an overrun.
+fn test_ring_corrupted_header_stays_in_bounds() {
+    var mem = alloc(16 + 64 + 16);
+    var rb = alloc(40);
+    var src = alloc(256);
+    var dstm = alloc(16 + 256 + 16);
+    memset(mem, 0xEE, 16 + 64 + 16);
+    memset(dstm, 0xEE, 16 + 256 + 16);
+    store64(rb, mem + 16);
+    store64(rb + 8, 64);
+    store64(rb + 16, 63);
+    store64(rb + 24, 0);
+    store64(rb + 32, 192);           # used = -192: a reset racing a write
+    assert_eq(vani_ring_write(rb, src, 200), 64, "write clamps to the payload");
+    var bad = 0;
+    var i = 0;
+    while (i < 16) {
+        if (load8(mem + i) != 0xEE) { bad = bad + 1; }
+        if (load8(mem + 80 + i) != 0xEE) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "the payload's guards are intact");
+    store64(rb + 24, 320);
+    store64(rb + 32, 0);             # used = 320 > size
+    assert_eq(_vani_ring_peek(rb, dstm + 16, 200), 64, "peek clamps to the payload");
+    bad = 0;
+    i = 0;
+    while (i < 16) {
+        if (load8(dstm + i) != 0xEE) { bad = bad + 1; }
+        i = i + 1;
+    }
+    i = 16 + 64;
+    while (i < 16 + 256 + 16) {
+        if (load8(dstm + i) != 0xEE) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "nothing written outside the 64 bytes peeked");
     return 0;
 }
 
@@ -2841,7 +4217,7 @@ fn main() {
     test_audit_med1_ctl_path_two_digits();
     test_audit_low1_ring_capacity_capped();
     test_audit_low1_next_pow2_bounds();
-    test_audit_cve_2025_40269_frames_max_constant();
+    test_audio_frames_max_constant();
 
     test_group("hw_params");
     test_hwp_layout_constants();
@@ -2948,7 +4324,7 @@ fn main() {
     test_device_wrap_field_projection();
     test_device_wrap_null_handle_is_device_open_err();
     test_open_rejects_out_of_range_card();
-    test_round_period_grain();
+    test_period_grain();
     test_latency_preset_period_math();
     test_device_null_guards();
     test_device_null_format_guards();
@@ -3015,6 +4391,62 @@ fn main() {
 
     test_group("1.3.0 bool predicates");
     test_predicates_are_bool();
+
+    test_group("1.3.1 error model");
+    test_err_result_is_shared_and_allocation_free();
+    test_result_unwrap_err_ends_the_process();
+    test_observability_emits_through_sakshi();
+    test_recovery_enodev_and_eintr();
+    test_resume_needs_prepare_by_state();
+    test_state_probe_on_unreadable_handles();
+
+    test_group("1.3.1 raw layer");
+    test_devpath_into_and_two_digit_device();
+    test_open_keeps_errno_and_names_busy();
+    test_close_marks_minus_one();
+    test_set_params_refuses_unencodable_values();
+    test_failed_hw_params_clears_dropped_cache();
+    test_can_set_reports_errno_and_exact_format();
+    test_sw_params_refuses_zero_thresholds();
+    test_hwp_init_any_on_dirty_buffer();
+    test_agnos_fmt_word();
+    test_write_bytes_s24_stride_at_call_site();
+    test_interval_single_point_clamp();
+    test_hwp_writer_range_guards();
+
+    test_group("1.3.1 device");
+    test_transfer_refuses_wrong_direction();
+    test_casual_start_threshold_by_direction();
+    test_xfer_frames_capped_not_refused();
+    test_device_scratch_owned_and_released();
+    test_ring_refuses_kernel_format_mismatch();
+    test_negotiate_helpers();
+    test_negotiate_pick_names_the_dimension();
+    test_negotiate_format_pick_gate_and_ladder();
+
+    test_group("1.3.1 transfers + ring");
+    test_record_to_ring_zero_request();
+    test_alsa_for_refuses_wide_unsigned();
+    test_ring_null_is_inert();
+    test_ring_copy_runs_exact();
+    test_ring_in_place_runs();
+    test_ring_edges_131();
+
+    test_group("1.3.1 mixer");
+    test_mixer_percent_mapping();
+    test_mixer_lattice();
+    test_mixer_range_guard();
+    test_mixer_mute_errno_and_addressing();
+
+    test_group("1.3.1 repair review gaps");
+    test_observability_enable_primes_clock();
+    test_err_and_wrap_survive_refused_alloc();
+    test_open_path_alloc_guards();
+    test_status_errno_and_state_mapping();
+    test_failed_open_errno_and_no_allocation();
+    test_mixer_close_on_fd_zero();
+    test_hwp_mask_bit_255();
+    test_ring_corrupted_header_stays_in_bounds();
 
     # The exit status is the verdict `cyrius test` and CI read. Through
     # 1.2.5 it was always 0: the failure count went unused. 1 on any

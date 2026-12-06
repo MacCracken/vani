@@ -89,3 +89,25 @@ real-hardware CI leg, which would make the whole question moot.
 - `tests/tcyr/vani.tcyr` — the `1.2.2 recovery policy` group
 - [`docs/audit/2026-08-20-v1.2.0-audit.md`](../audit/2026-08-20-v1.2.0-audit.md) §7 — the gap this closes
 - [ADR 0002](0002-freeze-full-vani-surface-at-1.0.md) — the freeze that rules out reshaping the public transfer API to suit tests
+
+## Addendum — 2026-12-06 (1.3.1): the transport is now tested, with no seam
+
+1.3.1 grew the transport: an `-EINTR` reissue (`VANI_RECOVERY_REISSUE`, so one call can
+issue three transfers), a state probe that reads an unplug as DISCONNECTED, and a resume
+that prepares only a stream that needs it. That is the "retry budget" condition this ADR
+named for revisiting. The repair review then showed the cost of the residue: every one of
+those arms could be deleted with the suite green.
+
+The answer is still **not** an indirection in the library. `tests/tcyr/vani_fake_kernel.tcyr`
+includes vani and then redefines `_audio_ioctl`, `_audio_open_pcm` and `_vani_ctl_open`. The
+compiler resolves a duplicated fn to its last definition program-wide and says so with a
+warning, so the real `vani_play` / `vani_record` / configure / negotiate / resume / mixer code
+runs against a scripted kernel. `src/` and both bundles are untouched, and the override exists
+only in that one translation unit, which CI runs as its own step. That answers this ADR's
+objections to options 1 and 2: there is no function pointer, no runtime cost, and no change
+to the bundles or the API. The roadmap P2 ("the prepare→retry sequence is still untested")
+closes with it. `tests/agnos/` applies the same idea to the agnos arms: a sed copy of
+`src/alsa.cyr` with the target define renamed, over a model of the snd band.
+
+The pure decision functions stay. They are still the cheapest, most exhaustive pin on the
+*policy*; the fake kernel pins the *wiring*.

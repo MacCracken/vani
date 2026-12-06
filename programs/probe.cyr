@@ -1,25 +1,17 @@
 # programs/probe.cyr — non-intrusive hardware probe
 #
-# Walks the v0.1.0 ALSA path: open → state-query → configure →
-# state-query → close. Verifies vani's syscall plumbing works
-# end-to-end against a real sound card without producing audio.
-#
-# What this DOES verify:
+# Walks open → state OPEN → vani_configure (a real HW_PARAMS) → state
+# SETUP → vani_prepare → state PREPARED → close, against a real sound
+# card, without producing audio. Verifies:
 #   - /dev/snd/pcmC{N}D{M}p path-builder correctness
-#   - syscall(open) reaches the kernel and returns a real fd
-#   - SNDRV_PCM_IOCTL_STATUS roundtrip works (state query)
-#   - vani_configure stores params on the handle
-#   - syscall(close) releases the fd cleanly
-#
-# What this does NOT verify (blocked on v0.2.0):
-#   - SNDRV_PCM_IOCTL_HW_PARAMS — full 608-byte struct packing
-#   - SNDRV_PCM_IOCTL_PREPARE — needs the kernel to be in SETUP
-#     state, which requires HW_PARAMS first
-#   - audio_write / audio_read against real hardware
-#
-# `programs/play_tone.cyr` is a placeholder for that v0.2.0
-# round-trip; it builds today but will fail at prepare until
-# HW_PARAMS lands.
+#   - open reaches the kernel and returns a real fd
+#   - SNDRV_PCM_IOCTL_STATUS round-trips (state query)
+#   - the 608-byte HW_PARAMS struct is accepted (OPEN → SETUP)
+#   - PREPARE is accepted (SETUP → PREPARED)
+#   - close releases the fd cleanly
+# The write path is play_tone's (audible) and throughput's (silent).
+# (This header described the v0.1.0 state — HW_PARAMS and PREPARE
+# "blocked on v0.2.0" — through 1.3.0; both have run since v0.2.0.)
 #
 # Defaults to card 1 device 0 — the canonical onboard analog
 # output on this dev box. Edit the constants below for your
@@ -58,7 +50,7 @@ fn main() {
     var res_tag, res = vani_open_playback(PROBE_CARD, PROBE_DEVICE);
     if (is_ok(res_tag) == 0) {
         _puts("  open: FAIL — ");
-        vani_err_print_name(vani_err_code(res));
+        _puts(vani_err_name(vani_err_code(res)));
         _puts("\n");
         return 1;
     }
@@ -84,8 +76,7 @@ fn main() {
         return 1;
     }
 
-    # 3. Configure (simplified path: stores params on handle,
-    # does NOT call HW_PARAMS yet — that's v0.2.0).
+    # 3. Configure: HW_PARAMS with the default 48 kHz stereo S16_LE.
     var fmt = vani_format_default();
     var cres_tag, cres = vani_configure(d, fmt);
     if (is_ok(cres_tag) == 0) {
@@ -121,7 +112,7 @@ fn main() {
     var pres_tag, pres = vani_prepare(d);
     if (is_ok(pres_tag) == 0) {
         _puts("  prepare: FAIL — ");
-        vani_err_print_name(vani_err_code(pres));
+        _puts(vani_err_name(vani_err_code(pres)));
         _puts("\n");
         vani_close(d);
         return 1;

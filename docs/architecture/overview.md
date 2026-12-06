@@ -47,7 +47,8 @@ entire stack from one bundle.
          (a busy PCM fails at once; transfers still block —
           001-pcm-open-nonblock.md)
 2. vani_configure(d, fmt)
-       → audio_set_params (alsa.cyr) → store rate / channels / bit_depth
+       → audio_set_params_fmt(…, vani_format_alsa(fmt), 0, 0) (alsa.cyr)
+       → ioctl(SNDRV_PCM_IOCTL_HW_PARAMS); rate / channels / bits cached
 3. vani_prepare(d)
        → ioctl(SNDRV_PCM_IOCTL_PREPARE)
 4. vani_play(d, buf, frames)
@@ -55,7 +56,7 @@ entire stack from one bundle.
        → on XRUN: vani_xrun_inc → audio_prepare → retry once
 5. vani_drain(d) or vani_drop(d)
        → ioctl DRAIN (wait for tail) / DROP (discard)
-6. vani_close(d) → close(fd)
+6. vani_close(d) → ioctl(DROP), close(fd); the transfer scratch is freed
 ```
 
 All via direct syscalls. No libasound. No middleware.
@@ -67,7 +68,7 @@ producer (decoder / synth / mixer)
    ↓ vani_ring_write
 RingBuffer  (pow-of-2 bytes, mask-wrap, used / free queries)
    ↓ vani_play_from_ring
-audio_write (stdlib) → kernel ALSA buffer → DMA → DAC → speakers
+audio_write (src/alsa.cyr) → kernel ALSA buffer → DMA → DAC → speakers
 ```
 
 Configurable ring buffer size trades latency for reliability:
@@ -80,8 +81,12 @@ compose to size the ring at a target latency for a given format.
 
 ## XRUN recovery
 
-ALSA reports a short / starved write as a negative return; the PCM
-state transitions to `SND_PCM_STATE_XRUN`. vani's recovery policy:
+A transfer cut short — by an XRUN, a signal or a stop — returns the
+frames it did move: a positive count, which `vani_play` / `vani_record`
+pass on as Ok (callers loop until every frame is written). Only a
+transfer that moved nothing returns a negative errno; after an underrun
+the PCM is in `SND_PCM_STATE_XRUN`. vani's recovery policy for the
+negative case:
 
 The classification is a pure function, `_vani_recovery_for(xfer_result,
 state)` in `src/error.cyr`, so it can be tested without a device — see
@@ -92,12 +97,23 @@ classify through it, then act:
 |-------|--------|-----------------|
 | XRUN | `audio_prepare` → retry once. Increment xrun_count. | `VANI_RECOVERY_REPREPARE` |
 | SUSPENDED | `audio_resume`; if the kernel lacks it, `audio_prepare`. Then retry once. | `VANI_RECOVERY_RESUME` |
-| DISCONNECTED | `VANI_ERR_DISCONNECTED`, **no retry** — the device is gone. | `VANI_RECOVERY_GONE` |
-| anything else, or a failed STATUS ioctl | `VANI_ERR_WRITE` / `VANI_ERR_READ`. | `VANI_RECOVERY_FAIL` |
+| DISCONNECTED, or the errno is -ENODEV | `VANI_ERR_DISCONNECTED`, **no retry** — the device is gone. | `VANI_RECOVERY_GONE` |
+| RUNNING / PREPARED and the errno is -EINTR | reissue once (no prepare), then classify that attempt. | `VANI_RECOVERY_REISSUE` |
+| anything else, or a failed STATUS ioctl | `VANI_ERR_WRITE` / `VANI_ERR_READ`. Not "the handle is dead": a stream in SETUP (after `vani_drain` / `vani_drop`, or a configure with no prepare) needs `vani_prepare(d)`. | `VANI_RECOVERY_FAIL` |
 
-The retry count is fixed at 1: if the second transfer also fails, vani
-returns `VANI_ERR_UNDERRUN` / `VANI_ERR_OVERRUN` so the caller decides
-whether to drop samples or back off.
+The state comes from `_vani_state_probe`, not the raw STATUS read: once a
+card is unplugged every ioctl on its fd answers -ENODEV (and one on a
+DISCONNECTED substream -EBADFD), so state 8 is never reported by a
+successful STATUS. The probe maps those two errnos to DISCONNECTED.
+Through 1.3.0 they read as a failed STATUS, so an unplug came back as
+`VANI_ERR_WRITE` / `VANI_ERR_READ` and `VANI_ERR_DISCONNECTED` — despite
+the 1.2.1 row above — was reachable only from a test.
+
+Recovery retries once per action: an XRUN or SUSPENDED stream is
+recovered and the transfer retried once (an -EINTR reissue may come
+first, so one call can make three transfers); if that retry fails, vani
+returns `VANI_ERR_UNDERRUN` / `VANI_ERR_OVERRUN`, or `VANI_ERR_SUSPENDED`,
+so the caller decides whether to drop samples or back off.
 
 Two of these rows were wrong for several releases and the errors were
 instructive. SUSPENDED was documented as "surface it, resume needs
@@ -117,7 +133,7 @@ The element ID descriptor and the value union are large structs —
 1224 B, `snd_ctl_elem_list` 80 B, all pinned by tests against the UAPI
 headers. Volume and mute read/write shipped at 0.3.0.
 
-Two properties are load-bearing and easy to get wrong:
+Three properties are load-bearing and easy to get wrong:
 
 - **Every value entry point type-gates first.** `ELEM_READ` and
   `ELEM_WRITE` have no kernel-side type check, so reading an INTEGER
@@ -126,19 +142,27 @@ Two properties are load-bearing and easy to get wrong:
   the one that did not, until 1.2.0.
 - **The element count is bounded before use.** `count` arrives from the
   kernel and drives a `store64` loop into a 1224-byte *stack* buffer.
-  It is clamped to the UAPI's `integer.value[128]` extent, and the
-  two-pass `ELEM_LIST` clamps the second pass's `used` to what the first
-  pass actually allocated — the set can change between the two ioctls.
+  A count above the UAPI's `integer.value[128]` extent is rejected
+  (Err), and the two-pass `ELEM_LIST` clamps the second pass's `used`
+  to what the first pass actually allocated.
+- **Name calls reach index 0 of a MIXER element only.** The value calls
+  address an element by iface MIXER, device 0, subdevice 0, index 0 and
+  its name. The list returns every element, so entries with index > 0
+  or on another interface are not reachable by name —
+  `_vani_mixer_list_addressable` says which are (documented at 1.3.1;
+  id-based calls are a roadmap item).
 
 ## yukti integration
 
 ```
-yukti: "card 0 has PCM playback at /dev/snd/pcmC0D0p,
-        supports 44100/48000 Hz, 16/24 bit"
+yukti: "card 0 has PCM playback at /dev/snd/pcmC0D0p"
    ↓
 vani_open_yukti(desc)
    ↓
-vani: open device, vani_configure to the negotiated format
+vani_format_negotiate (HW_REFINE): the capabilities — yukti's
+descriptor carries none
+   ↓
+vani_configure to the negotiated format
    ↓
 (a decoder or synth produces PCM frames)
    ↓
@@ -169,9 +193,11 @@ construction**: zero cross-module references in its source. That is a
 property to preserve, not an accident — adding a call from `alsa.cyr`
 into any sibling module silently breaks the single-module bundle.
 
-Core omits the `vani_*` device wrapper, ring buffer, capture, mixer,
-typed errors and yukti integration. It suits consumers that need only
-"open / set_params / write / drain / close" and do not want to pay the
+Core omits the `vani_*` device wrapper, the `vani_play` / `vani_record`
+XRUN-recovery wrappers, ring buffer, mixer, typed errors and yukti
+integration — the raw PCM shim keeps both directions. It suits consumers
+that need only "open / set_params / write / read / drain / close" and do
+not want to pay the
 full bundle's parse and codegen cost. Originally driven by the
 cyrius-doom proposal at `cyrius-doom/docs/proposals/vani-audio-core-profile.md`.
 
@@ -180,11 +206,12 @@ consumer's `cyrius deps` reads them. A stale sidecar breaks downstream
 builds while both `.cyr` files look fine, which is why the drift gate
 covers them.
 
-The sidecar is computed from every identifier-shaped word in the bundle,
-**comments included**, so a word in a `src/alsa.cyr` comment can add
-stdlib modules to the core profile — and the drift gate passes if the
-regenerated sidecar is committed with it. See
-[002](002-distlib-deps-counts-comment-words.md).
+Through the cyrius 6.6.8 distlib the sidecar was computed from every
+identifier-shaped word in the bundle, **comments included**, so a word
+in a `src/alsa.cyr` comment could add stdlib modules to the core profile
+([002](002-distlib-deps-counts-comment-words.md)). Since 6.6.18 the
+sidecar is compile-verified and comment words do not move it (re-checked
+on the 6.7.18 pin at 1.3.1); 002 is kept as the history.
 
 ## The pin is the supply chain
 

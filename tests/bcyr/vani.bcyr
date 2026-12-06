@@ -114,8 +114,8 @@ fn bench_alsa_for() {
 # ================================================================
 # ring buffer
 # ================================================================
-# Per-call cost includes the inner byte-copy loop, so use the
-# smaller batch. Source / dest buffers reused across iterations.
+# Per-call cost includes the inner copy loop, so use the smaller
+# batch. Source / dest buffers reused across iterations.
 
 fn bench_ring_write_64b() {
     var b = bench_new("ring_write_64b");
@@ -137,8 +137,11 @@ fn bench_ring_write_64b() {
     return 0;
 }
 
-fn bench_ring_read_64b() {
-    var b = bench_new("ring_read_64b");
+# A reset + a 64-byte write + a 64-byte read. Named ring_read_64b
+# through 1.3.0, which overstated the read about 2x (1.3.1, R1-56): the
+# rows under that name in bench-history.csv are this workload.
+fn bench_ring_write_read_64b() {
+    var b = bench_new("ring_write_read_64b");
     var rb = vani_ring_new(4096);
     var src = alloc(64);
     var dst = alloc(64);
@@ -150,6 +153,60 @@ fn bench_ring_read_64b() {
             vani_ring_reset(rb);
             vani_ring_write(rb, src, 64);
             vani_ring_read(rb, dst, 64);
+            bi = bi + 1;
+        }
+        bench_batch_stop(b, BIG_BATCH);
+        ri = ri + 1;
+    }
+    bench_report(b); _csv_row(b);
+    return 0;
+}
+
+# The read alone: each round fills the ring with BIG_BATCH reads' worth
+# OUTSIDE the timed window, then times exactly BIG_BATCH 64-byte reads
+# (1.3.1; the first draft refilled inside the window and reported ~1.7x
+# the read).
+fn bench_ring_read_only_64b() {
+    var b = bench_new("ring_read_only_64b");
+    var rb = vani_ring_new(64 * BIG_BATCH);
+    var src = alloc(64 * BIG_BATCH);
+    var dst = alloc(64);
+    var ri = 0;
+    while (ri < BIG_ROUNDS) {
+        vani_ring_reset(rb);
+        vani_ring_write(rb, src, 64 * BIG_BATCH);
+        bench_batch_start(b);
+        var bi = 0;
+        while (bi < BIG_BATCH) {
+            vani_ring_read(rb, dst, 64);
+            bi = bi + 1;
+        }
+        bench_batch_stop(b, BIG_BATCH);
+        ri = ri + 1;
+    }
+    bench_report(b); _csv_row(b);
+    return 0;
+}
+
+# One 10 ms period of 48 kHz S16 stereo (480 frames = 1920 bytes)
+# gathered out of the ring across its end — 996 bytes from the tail,
+# 924 from the start — as vani_play_from_ring does when the run wraps
+# (1.3.1). A peek consumes nothing, so every iteration gathers the same
+# wrapping run.
+fn bench_ring_peek_1920b() {
+    var b = bench_new("ring_peek_1920b");
+    var rb = vani_ring_new(4096);
+    var src = alloc(4096);
+    var dst = alloc(4096);
+    vani_ring_write(rb, src, 4096);
+    vani_ring_read(rb, dst, 3100);
+    vani_ring_write(rb, src, 3100);   # rpos 3100, full: the next 1920 wrap
+    var ri = 0;
+    while (ri < BIG_ROUNDS) {
+        bench_batch_start(b);
+        var bi = 0;
+        while (bi < BIG_BATCH) {
+            _vani_ring_peek(rb, dst, 1920);
             bi = bi + 1;
         }
         bench_batch_stop(b, BIG_BATCH);
@@ -180,8 +237,9 @@ fn bench_ring_used() {
 # ================================================================
 # hwp struct manipulation
 # ================================================================
-# These are heavier — _hwp_init_any writes 608 bytes plus loops to
-# fill 24 u32s and 36 u32s. Use big batch size.
+# These are heavier — _hwp_init_any zeroes 608 bytes a word at a time,
+# then fills 24 mask u32s and 12 interval-max u32s (+ rmask). Use big
+# batch size.
 
 fn bench_hwp_init_any() {
     var b = bench_new("hwp_init_any");
@@ -282,6 +340,30 @@ fn bench_negotiate_format_pick() {
     return 0;
 }
 
+# The quality walk itself: a mask holding only U8, with a preferred
+# format that is absent, so the pick tries all five rungs. The row above
+# returns at its first check (1.3.1, R1-56).
+fn bench_negotiate_format_pick_walk() {
+    var b = bench_new("negotiate_format_pick_walk");
+    var hwp = alloc(HWP_SIZE);
+    _hwp_init_any(hwp);
+    _hwp_mask_set_value(hwp, SNDRV_PCM_HW_PARAM_FORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK,
+      SND_PCM_FORMAT_U8);
+    var ri = 0;
+    while (ri < ROUNDS) {
+        bench_batch_start(b);
+        var bi = 0;
+        while (bi < BATCH_SIZE) {
+            _negotiate_format_pick(hwp, SND_PCM_FORMAT_FLOAT_LE);
+            bi = bi + 1;
+        }
+        bench_batch_stop(b, BATCH_SIZE);
+        ri = ri + 1;
+    }
+    bench_report(b); _csv_row(b);
+    return 0;
+}
+
 # ================================================================
 # Realistic workload: simulate one 200 ms playback worth of ring
 # writes (9600 frames × 4 bytes/frame = 38400 bytes).
@@ -319,12 +401,15 @@ fn main() {
     bench_alsa_for();
     bench_ring_used();
     bench_ring_write_64b();
-    bench_ring_read_64b();
+    bench_ring_write_read_64b();
+    bench_ring_read_only_64b();
+    bench_ring_peek_1920b();
     bench_hwp_init_any();
     bench_hwp_mask_set_value();
     bench_hwp_interval_set_exact();
     bench_hwp_mask_has_bit();
     bench_negotiate_format_pick();
+    bench_negotiate_format_pick_walk();
     bench_ring_200ms_playback();
     return 0;
 }

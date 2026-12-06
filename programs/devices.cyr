@@ -87,7 +87,7 @@ fn _probe_via_yukti(desc) {
     var res_tag, res = vani_open_yukti(desc);
     if (is_ok(res_tag) == 0) {
         _puts("  open: FAIL — ");
-        vani_err_print_name(vani_err_code(res));
+        _puts(vani_err_name(vani_err_code(res)));
         _puts("\n");
         return 1;
     }
@@ -140,7 +140,7 @@ fn _probe_via_yukti(desc) {
     var pres_tag, pres = vani_prepare(d);
     if (is_ok(pres_tag) == 0) {
         _puts("  prepare: FAIL — ");
-        vani_err_print_name(vani_err_code(pres));
+        _puts(vani_err_name(vani_err_code(pres)));
         _puts("\n");
         vani_close(d);
         return 1;

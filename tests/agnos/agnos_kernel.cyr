@@ -1,0 +1,136 @@
+# tests/agnos/agnos_kernel.cyr — a host model of the agnos snd band #64-69
+#
+# Modelled on agnos kernel/core/syscall.cyr (aef48206, lines 13502-13610)
+# and checked against the real kernel under QEMU at 1.3.1: slots 0..3
+# owned by pid, one live stream, a 16384-frame ring tracked by appl / hw
+# counters (snd_open re-arms 2048 frames ahead of the play head), the
+# 2^20-frame write cap, `frames <= 0 -> 0` checked before the slot, and
+# snd_config validating 48000 Hz / S16 / stereo and storing nothing.
+# Used only by tests/agnos/vani_agnos_model.tcyr.
+var _mk_tab = 0;          # [0..3] used, [4..7] pid
+var _mk_active = 0 - 1;
+var _mk_hw = 0;
+var _mk_appl = 0;
+var _mk_pid = 1;          # the calling process
+var _mk_present = 1;
+var _mk_frames_in = 0;    # total frames copied into the ring
+var _mk_last_cfg_rate = 0;
+var _mk_last_cfg_fmt = 0;
+var _mk_cfg_calls = 0;
+var _mk_open_calls = 0;
+var _mk_close_calls = 0;
+var _mk_write_calls = 0;
+var _mk_last_write_n = 0;
+
+fn _mk_init(): i64 {
+    if (_mk_tab == 0) {
+        _mk_tab = alloc(64);
+        memset(_mk_tab, 0, 64);
+    }
+    return 0;
+}
+fn _mk_used(s): i64 { _mk_init(); return load64(_mk_tab + s * 8); }
+fn _mk_owner(s): i64 { _mk_init(); return load64(_mk_tab + 32 + s * 8); }
+fn _mk_owned(s): i64 {
+    if (s < 0) { return 0; }
+    if (s >= 4) { return 0; }
+    if (_mk_used(s) == 0) { return 0; }
+    if (_mk_owner(s) != _mk_pid) { return 0; }
+    return 1;
+}
+fn _mk_reset(): i64 {
+    _mk_init();
+    memset(_mk_tab, 0, 64);
+    _mk_active = 0 - 1;
+    _mk_hw = 0;
+    _mk_appl = 0;
+    _mk_pid = 1;
+    _mk_present = 1;
+    _mk_frames_in = 0;
+    _mk_cfg_calls = 0;
+    _mk_open_calls = 0;
+    _mk_close_calls = 0;
+    _mk_write_calls = 0;
+    _mk_last_write_n = 0;
+    return 0;
+}
+fn sys_snd_open(): i64 {
+    _mk_init();
+    _mk_open_calls = _mk_open_calls + 1;
+    if (_mk_present == 0) { return 0 - 1; }
+    if (_mk_active != (0 - 1)) { return 0 - 1; }
+    var s = 0;
+    var got = 0 - 1;
+    while (s < 4) {
+        if (got < 0) {
+            if (_mk_used(s) == 0) { got = s; }
+        }
+        s = s + 1;
+    }
+    if (got < 0) { return 0 - 1; }
+    _mk_appl = _mk_hw + 2048;
+    store64(_mk_tab + got * 8, 1);
+    store64(_mk_tab + 32 + got * 8, _mk_pid);
+    _mk_active = got;
+    return got;
+}
+fn sys_snd_config(slot, rate, fmt): i64 {
+    _mk_cfg_calls = _mk_cfg_calls + 1;
+    _mk_last_cfg_rate = rate;
+    _mk_last_cfg_fmt = fmt;
+    if (_mk_owned(slot) == 0) { return 0 - 1; }
+    if (rate != 48000) { return 0 - 1; }
+    if (((fmt >> 8) & 255) != 16) { return 0 - 1; }
+    if ((fmt & 255) != 2) { return 0 - 1; }
+    return 0;
+}
+fn _mk_write(slot, buf, frames, nb): i64 {
+    _mk_write_calls = _mk_write_calls + 1;
+    if (frames <= 0) { return 0; }
+    if (_mk_owned(slot) == 0) { return 0 - 1; }
+    if (frames > 1048576) { return 0 - 1; }
+    if (nb == 1) {
+        if (_mk_hw > _mk_appl) { _mk_appl = _mk_hw; }
+        var f0 = 16384 - (_mk_appl - _mk_hw) - 1;
+        var n0 = frames;
+        if (n0 > f0) { n0 = f0; }
+        if (n0 > 0) {
+            _mk_appl = _mk_appl + n0;
+            _mk_frames_in = _mk_frames_in + n0;
+        }
+        _mk_last_write_n = n0;
+        return n0;
+    }
+    # blocking: model the DAC consuming as we go
+    _mk_appl = _mk_appl + frames;
+    _mk_hw = _mk_appl - 2048;
+    _mk_frames_in = _mk_frames_in + frames;
+    _mk_last_write_n = frames;
+    return frames;
+}
+fn sys_snd_write(slot, buf, frames): i64 { return _mk_write(slot, buf, frames, 0); }
+fn sys_snd_write_nb(slot, buf, frames): i64 { return _mk_write(slot, buf, frames, 1); }
+fn sys_snd_close(slot): i64 {
+    _mk_close_calls = _mk_close_calls + 1;
+    if (_mk_owned(slot) == 0) { return 0 - 1; }
+    store64(_mk_tab + slot * 8, 0);
+    store64(_mk_tab + 32 + slot * 8, 0);
+    if (slot == _mk_active) {
+        _mk_appl = _mk_hw;        # ring zeroed: nothing queued
+        _mk_active = 0 - 1;
+    }
+    return 0;
+}
+fn sys_snd_drain(slot): i64 {
+    if (_mk_owned(slot) == 0) { return 0 - 1; }
+    _mk_hw = _mk_appl;
+    return 0;
+}
+fn sys_snd_avail(slot): i64 {
+    if (_mk_owned(slot) == 0) { return 0 - 1; }
+    if (_mk_hw > _mk_appl) { _mk_appl = _mk_hw; }
+    var fr = 16384 - (_mk_appl - _mk_hw) - 1;
+    if (fr < 0) { fr = 0; }
+    return fr;
+}
+fn _mk_queued(): i64 { return _mk_appl - _mk_hw; }

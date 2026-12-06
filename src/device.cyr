@@ -1,21 +1,26 @@
 # @public — stable API surface
 # device.cyr — VaniDevice handle wrapping src/alsa.cyr
 #
-# audio.cyr (in cyrius stdlib) gives us the raw fd + ioctl primitives
-# but stops at "store the params on the handle struct". VaniDevice
+# src/alsa.cyr issues the raw ioctls (the audio_* layer). VaniDevice
 # adds: a typed open path that returns a Result, format-state
 # tracking, an XRUN counter, and a yukti-descriptor adapter so
 # discovery (yukti's job) feeds straight into open (vani's job).
 #
 # VaniDevice struct layout (64 bytes):
-#   +0:  audio_h   — pointer to the audio handle (32 bytes, src/alsa.cyr)
+#   +0:  audio_h   — pointer to the audio handle (32 bytes, src/alsa.cyr);
+#                    0 once vani_close has run
 #   +8:  card      — ALSA card number
 #   +16: device    — ALSA device number
-#   +24: format    — VaniFormat ptr (or 0 until configured)
+#   +24: format    — VaniFormat ptr; 0 until configured, and again after
+#                    a failed configure the kernel undid (1.3.1)
 #   +32: direction — 0 playback, 1 capture
 #   +40: xrun_count — observed underruns/overruns since open
-#   +48: scratch   — cached transfer buffer (0 until first ring transfer)
+#   +48: scratch   — transfer buffer for a ring run that wraps (0 until
+#                    one does); owned by this device, fl_alloc'd (1.3.1)
 #   +56: scratch_cap — bytes the cached buffer can hold
+#
+# The wrapper itself is bump-allocated and outlives vani_close, which is
+# what keeps a repeat close a no-op; the PCM and the scratch are released.
 #
 # Grew 48 -> 64 at 1.2.0. The ring transfer paths used to `alloc()` a
 # fresh scratch buffer on EVERY call, out of a bump allocator that
@@ -74,20 +79,47 @@ fn vani_state_from_raw(raw): i64 {
     return raw;
 }
 
+# The device state after a failure, for the transfer and resume paths
+# and the two state queries. Like audio_get_state, but an unplugged card
+# reads as SND_PCM_STATE_DISCONNECTED instead of -1: once a card is gone
+# every ioctl on its fd answers -ENODEV (snd_shutdown_f_ops), and one on
+# a DISCONNECTED substream -EBADFD (snd_pcm_common_ioctl answers that
+# state before any dispatch; on a PCM fd STATUS has no other -EBADFD), so
+# a successful STATUS never reports state 8 at all. Through 1.3.0 both
+# read -1, so VANI_ERR_DISCONNECTED and VANI_STATE_DISCONNECTED were
+# unreachable on a real unplug. -1 for any other failure. Private.
+fn _vani_state_probe(h): i64 {
+    return _vani_state_from_status(_audio_status_state(h));
+}
+
+# The mapping itself, pure so the suite pins every row: a state passes
+# through, -ENODEV (19) and -EBADFD (77) read as DISCONNECTED, any other
+# failure as -1.
+fn _vani_state_from_status(st): i64 {
+    if (st == 0 - 19) { return SND_PCM_STATE_DISCONNECTED; }
+    if (st == 0 - 77) { return SND_PCM_STATE_DISCONNECTED; }
+    if (st < 0) { return 0 - 1; }
+    return st;
+}
+
 fn vani_state_typed(d): i64 {
-    return vani_state_from_raw(audio_get_state(vani_audio_handle(d)));
+    return vani_state_from_raw(_vani_state_probe(vani_audio_handle(d)));
 }
 
 # ================================================================
 # Open / close
 # ================================================================
 
+# Wrap an open audio handle. A refused allocation closes the handle
+# first: it would otherwise hold the PCM busy until exit (through 1.3.0
+# it was left open).
 fn _vani_device_wrap(audio_h, card, device, direction): i64 {
     if (audio_h == 0) {
         return vani_err_result(VANI_ERR_DEVICE_OPEN);
     }
     var d = alloc(64);
     if (d == 0) {
+        audio_close(audio_h);
         return vani_err_result(VANI_ERR_DEVICE_OPEN);
     }
     store64(d, audio_h);
@@ -101,45 +133,113 @@ fn _vani_device_wrap(audio_h, card, device, direction): i64 {
     return vani_ok(d);
 }
 
-# Cached transfer scratch buffer, grown on demand. Returns 0 if the
-# allocation fails, so callers must check. Steady-state playback asks
-# for the same size every call and allocates exactly once; a caller
-# that varies the size pays only when it grows. Private helper.
+# The open error for an errno from _audio_open_dir. A busy PCM — every
+# subdevice held, which fails at once since 1.2.6 — is DEVICE_BUSY;
+# anything else DEVICE_OPEN. Through 1.3.0 no path produced DEVICE_BUSY,
+# a public code since v0.2.0. The literal 16, not the stdlib's EBUSY:
+# the agnos and Windows peers do not name it. Pure.
+fn _vani_open_err_code(err): i64 {
+    if (err == 0 - 16) { return VANI_ERR_DEVICE_BUSY; }
+    return VANI_ERR_DEVICE_OPEN;
+}
+
+# The one open path behind vani_open_playback / _capture / _yukti.
+fn _vani_open_dir(card, device, direction): i64 {
+    var capture = 0;
+    if (direction == VANI_CAPTURE) { capture = 1; }
+    var h = _audio_open_dir(card, device, capture);
+    if (h < 0) { return vani_err_result(_vani_open_err_code(h)); }
+    return _vani_device_wrap(h, card, device, direction);
+}
+
+# Transfer scratch for a ring run that wraps, grown on demand. Returns 0
+# if the allocation fails, so callers must check; the old buffer then
+# stays cached. Steady-state playback asks for the same size every call
+# and allocates once.
+#
+# fl_alloc, not alloc (1.3.1): the buffer belongs to the device, so a
+# growth and vani_close give it back. Through 1.3.0 it came from the bump
+# allocator, which frees nothing: every growth stranded the old buffer
+# (a ring fill rising call to call — a failing device under a producer
+# that keeps pushing — allocated at every new high, O(fill^2) in all),
+# and every open / ring transfer / close cycle stranded one more. A
+# larger ask also rounds up to a power of two (capped by
+# _next_pow2's 1 GiB), so a rising fill reallocates log2 times, not
+# once per call. Private helper.
 fn _vani_device_scratch(d, need_bytes): i64 {
     if (need_bytes <= 0) { return 0; }
     var cap = load64(d + 56);
     if (cap >= need_bytes) { return load64(d + 48); }
-    var buf = alloc(need_bytes);
+    var want = _next_pow2(need_bytes);
+    if (want < need_bytes) { want = need_bytes; }
+    var buf = fl_alloc(want);
     if (buf == 0) { return 0; }
+    var old = load64(d + 48);
+    if (old != 0) { fl_free(old); }
     store64(d + 48, buf);
-    store64(d + 56, need_bytes);
+    store64(d + 56, want);
     return buf;
 }
 
+# Bytes per frame the KERNEL moves on this device: channels times the
+# physical sample width, from the raw handle's cache, which
+# audio_set_params_fmt rewrites after every successful HW_PARAMS no
+# matter who issued it. 0 when the device is closed or its raw handle
+# holds no configuration. The ring transfers size the buffer they hand
+# the kernel from the VaniFormat at +24, and a HW_PARAMS re-run through
+# vani_audio_handle(d) changes this value but not that one — so they
+# check that the two agree first (1.3.1). Through 1.3.0 a mismatch let
+# READI write past the scratch buffer and WRITEI read past it. Private.
+fn _vani_device_kernel_bpf(d): i64 {
+    var h = vani_audio_handle(d);
+    if (h == 0) { return 0; }
+    var bps = _alsa_phys_bytes_for_bits(audio_bit_depth(h));
+    var ch = audio_channels(h);
+    if (bps <= 0) { return 0; }
+    if (ch <= 0)  { return 0; }
+    return ch * bps;
+}
+
+# The frame count vani_play / vani_record hand to audio_write /
+# audio_read. Those refuse more than AUDIO_FRAMES_MAX with -1 before any
+# ioctl: an argument rejection, not a device failure. Passed through, it
+# reached _vani_recovery_for as if the transfer had failed, so an
+# over-cap request ended as VANI_ERR_WRITE / READ on a healthy stream
+# (after a needless re-prepare or resume when the stream was in XRUN or
+# SUSPENDED) and never succeeded. Asking for at most the cap gives the
+# short transfer both functions document (1.3.1). Private helper.
+fn _vani_xfer_frames(frames): i64 {
+    if (frames > AUDIO_FRAMES_MAX) { return AUDIO_FRAMES_MAX; }
+    return frames;
+}
+
 fn vani_open_playback(card, device): i64 {
-    var h = audio_open_playback(card, device);
-    return _vani_device_wrap(h, card, device, VANI_PLAYBACK);
+    return _vani_open_dir(card, device, VANI_PLAYBACK);
 }
 
 fn vani_open_capture(card, device): i64 {
-    var h = audio_open_capture(card, device);
-    return _vani_device_wrap(h, card, device, VANI_CAPTURE);
+    return _vani_open_dir(card, device, VANI_CAPTURE);
 }
 
-# Close releases the underlying audio handle and the VaniDevice
-# wrapper. Always returns 0 — close is best-effort.
-# Idempotent: the handle slot is zeroed after the close, so a second
-# call is a no-op rather than a second close of a descriptor the kernel
-# may already have handed to someone else. (Not idempotent from v0.2.0
-# through 1.2.0 — filed LOW by the 1.2.0 sweep and fixed at 1.2.1;
-# no in-tree path double-closes, so this is hardening for
-# out-of-tree consumers.)
+# Close releases the PCM and the device's transfer scratch. The 64-byte
+# wrapper stays allocated (bump heap), which is what lets a second call
+# be a no-op rather than a second close of a descriptor the kernel may
+# already have handed to someone else. Always returns 0 — close is
+# best-effort. (Not idempotent from v0.2.0 through 1.2.0 — filed LOW by
+# the 1.2.0 sweep and fixed at 1.2.1. Through 1.3.0 this comment said
+# the wrapper was released too, and the scratch was never released.)
 fn vani_close(d): i64 {
     if (d == 0) { return 0; }
     var h = load64(d);
     if (h != 0) {
         audio_close(h);
         store64(d, 0);
+    }
+    var sc = load64(d + 48);
+    if (sc != 0) {
+        fl_free(sc);
+        store64(d + 48, 0);
+        store64(d + 56, 0);
     }
     return 0;
 }
@@ -148,6 +248,11 @@ fn vani_close(d): i64 {
 # Accessors
 # ================================================================
 
+# The raw audio_* handle. A HW_PARAMS issued through it directly
+# (audio_set_params*) is not mirrored into this device's VaniFormat; the
+# ring transfers refuse to run while the kernel's frame SIZE differs from
+# the VaniFormat's (see _vani_device_kernel_bpf) — a same-size change of
+# rate or byte order is not caught.
 fn vani_audio_handle(d): i64 {
     if (d == 0) { return 0; }
     return load64(d);
@@ -164,11 +269,31 @@ fn vani_xrun_inc(d): i64 {
 }
 
 # ================================================================
-# Configure — push a VaniFormat through audio_set_params
+# Configure — push a VaniFormat through HW_PARAMS
 # ================================================================
-# audio.cyr's set_params is the simplified path (no full HW_PARAMS
-# struct yet); when stdlib gains the full negotiation ioctl this
-# function picks it up without API changes.
+# HW_PARAMS with the VaniFormat's own rate, channels and AlsaFormat
+# (audio_set_params_fmt). vani_configure leaves period and buffer to the
+# kernel's fixed rule — the smallest period, then the largest buffer;
+# see audio_set_params_fmt — so pass explicit sizes to
+# vani_configure_buffered, or use a latency preset, to choose them.
+#
+# A refused configure leaves the device in one of two states, and
+# vani mirrors the kernel: a refusal before the ioctl (bad arguments) or
+# one of HW_PARAMS' early refusals (-EBADFD from its state check, -EBUSY
+# from its buffer lock) leaves the stream exactly as it was, with its
+# configuration and VaniFormat; a failure the kernel answered by
+# dropping the configuration (the substream back in OPEN) clears the raw
+# handle's cache, and then this device's VaniFormat too, so the device
+# reads unconfigured instead of reporting a configuration it no longer
+# has (1.3.1). After a successful configure the stream is in SETUP: call
+# vani_prepare before the first transfer.
+
+# Mirror a failed configure into +24: clear it when the raw handle's
+# cache was cleared (see audio_set_params_fmt). Private.
+fn _vani_configure_failed(d, h): i64 {
+    if (audio_rate(h) <= 0) { store64(d + 24, 0); }
+    return vani_err_result(VANI_ERR_HW_PARAMS);
+}
 
 fn vani_configure(d, fmt): i64 {
     if (d == 0)   { return vani_err_result(VANI_ERR_DEVICE_INVALID); }
@@ -184,16 +309,17 @@ fn vani_configure(d, fmt): i64 {
       vani_format_alsa(fmt),
       0, 0);
     if (r < 0) {
-        return vani_err_result(VANI_ERR_HW_PARAMS);
+        return _vani_configure_failed(d, h);
     }
     store64(d + 24, fmt);
     return vani_ok(d);
 }
 
 # Configure with explicit period and buffer sizes (in frames).
-# `period_frames=0` / `buffer_frames=0` leaves those "any". Used
-# by the latency presets below; consumers can also call directly
-# for fine-grained control.
+# `period_frames=0` / `buffer_frames=0` leaves those "any" (the kernel's
+# fixed rule — see vani_configure); a negative size is refused. Used by
+# the latency presets below; consumers can also call directly for
+# fine-grained control.
 fn vani_configure_buffered(d, fmt, period_frames, buffer_frames): i64 {
     if (d == 0)   { return vani_err_result(VANI_ERR_DEVICE_INVALID); }
     if (fmt == 0) { return vani_err_result(VANI_ERR_FORMAT_UNSUPPORTED); }
@@ -204,7 +330,7 @@ fn vani_configure_buffered(d, fmt, period_frames, buffer_frames): i64 {
       vani_format_alsa(fmt),
       period_frames, buffer_frames);
     if (r < 0) {
-        return vani_err_result(VANI_ERR_HW_PARAMS);
+        return _vani_configure_failed(d, h);
     }
     store64(d + 24, fmt);
     return vani_ok(d);
@@ -227,34 +353,81 @@ fn vani_set_sw_params(d, start_threshold, stop_threshold, avail_min): i64 {
 # trade-off curve. Both run HW_PARAMS then SW_PARAMS in one shot;
 # caller still needs to vani_prepare(d) afterwards.
 #
-# Low-latency: 5 ms period × 4 = 20 ms total buffer. Pro audio,
-# real-time monitoring. start_threshold=1 (start ASAP).
+# Low-latency: 10 ms period x 4 = 40 ms total buffer. Pro audio,
+# real-time monitoring. start_threshold = 1 (start ASAP). (This line said
+# 5 ms x 4 = 20 ms through 1.3.0; the code has used 10 ms since 0.4.x,
+# when the 5 ms period — 960 bytes — was refused by HDA's 128-byte
+# PERIOD_BYTES step.)
 #
-# Casual: 16 ms period × 4 = 64 ms total. Music playback, video.
-# start_threshold = 2 periods worth (gives kernel a head start).
+# Casual: 16 ms period x 4 = 64 ms total. Music playback, video.
+# start_threshold = 2 periods for playback (a head start); 1 for
+# capture — see _vani_casual_start_threshold.
+#
+# Both program PERIOD_SIZE and BUFFER_SIZE EXACTLY, so the period must
+# land on every step the driver imposes; see _vani_period_grain.
 
-# Round a frame count up to the next multiple of 16. HDA controllers
-# typically require period_size to be a multiple of a hardware grain
-# (often 32 or 64); 16 is the conservative minimum. Reduces "kernel
-# rejected our HW_PARAMS" surprises across HDA / USB / HDMI codecs.
-fn _vani_round_period(frames): i64 {
-    if (frames < 16) { return 16; }
-    var rem = frames & 15;  # frames % 16
+# Frames per period step at this format. snd-hda-intel constrains
+# PERIOD_BYTES and BUFFER_BYTES to multiples of 128 BYTES wherever
+# align_buffer_size is set (azx_pcm_open) — the default on AMD,
+# ATI/NVIDIA HDMI, Creative, Intel HSW/BDW HDMI and NVL controllers. In
+# frames that grain is 128 / gcd(128, bytes_per_frame): 32 for S16
+# stereo, 64 for S16 mono, 16 for 32-bit stereo. Never below 16 frames,
+# the conservative minimum vani used everywhere through 1.3.0 — which
+# fell short of 128 bytes below 8 bytes per frame, so
+# vani_configure_casual(vani_format_cd()) (705 -> 720 frames, 2880 bytes)
+# and mono low-latency failed HW_PARAMS with -EINVAL on those
+# controllers. Every multiple of this is also a multiple of 16, so
+# drivers that need only the old grain are unaffected. Pure.
+fn _vani_period_grain(fmt): i64 {
+    var bpf = vani_bytes_per_frame(fmt);
+    if (bpf <= 0) { return 16; }
+    var g = 16;
+    while (((g * bpf) & 127) != 0) {
+        g = g * 2;
+    }
+    return g;
+}
+
+# A preset's period: `ms` at the format's rate, rounded UP to the
+# format's grain, and never below one grain. Pure.
+fn _vani_preset_period(fmt, ms): i64 {
+    var grain = _vani_period_grain(fmt);
+    var frames = (vani_format_rate(fmt) * ms) / 1000;
+    if (frames < grain) { return grain; }
+    var rem = frames % grain;
     if (rem == 0) { return frames; }
-    return frames + (16 - rem);
+    return frames + (grain - rem);
+}
+
+# start_threshold for the casual preset, by stream direction. The kernel
+# reads the field differently per direction (pcm_lib.c,
+# __snd_pcm_lib_xfer):
+#   playback - the stream starts once this many frames are queued, so a
+#              threshold above 1 is a real head start;
+#   capture  - the stream starts only when ONE read asks for at least
+#              this many frames. A shorter read on a PREPARED stream
+#              waits for data that never arrives, and wait_for_avail
+#              fails it with -EIO — so every period-sized vani_record came
+#              back Err(READ), and the first overrun's re-prepare stalled
+#              the same way.
+# Through 1.3.0 the preset used 2 periods for both. 1 is the kernel's
+# own default and what arecord uses. Pure.
+fn _vani_casual_start_threshold(direction, period_frames): i64 {
+    if (direction == VANI_CAPTURE) { return 1; }
+    return period_frames * 2;
 }
 
 fn vani_configure_low_latency(d, fmt): i64 {
     if (d == 0)   { return vani_err_result(VANI_ERR_DEVICE_INVALID); }
     if (fmt == 0) { return vani_err_result(VANI_ERR_FORMAT_UNSUPPORTED); }
-    var rate = vani_format_rate(fmt);
-    # 10 ms period × 4 = 40 ms total. Sub-10ms periods are
-    # rejected by HDA Generic (kernel likely needs a larger BDL
-    # alignment than the HW_REFINE bounds suggest). Dedicated
-    # USB-audio interfaces can go lower; consumers needing that
-    # should call vani_configure_buffered directly with their
-    # interface-specific values.
-    var period_frames = _vani_round_period((rate * 10) / 1000);
+    # 10 ms period × 4 = 40 ms total — a policy choice. The old 5 ms
+    # (240-frame, 960-byte) period was refused on HDA by the 128-byte
+    # PERIOD_BYTES step, not by a 10 ms floor; _vani_period_grain now
+    # rounds every preset onto that step. Dedicated USB-audio interfaces
+    # can go lower; consumers needing that should call
+    # vani_configure_buffered directly with their interface-specific
+    # values.
+    var period_frames = _vani_preset_period(fmt, 10);
     var buffer_frames = period_frames * 4;
     var cres_tag, cres = vani_configure_buffered(d, fmt, period_frames, buffer_frames);
     if (is_ok(cres_tag) == 0) { return Err(cres); }
@@ -264,24 +437,34 @@ fn vani_configure_low_latency(d, fmt): i64 {
 fn vani_configure_casual(d, fmt): i64 {
     if (d == 0)   { return vani_err_result(VANI_ERR_DEVICE_INVALID); }
     if (fmt == 0) { return vani_err_result(VANI_ERR_FORMAT_UNSUPPORTED); }
-    var rate = vani_format_rate(fmt);
-    var period_frames = _vani_round_period((rate * 16) / 1000);
+    var period_frames = _vani_preset_period(fmt, 16);
     var buffer_frames = period_frames * 4;
     var cres_tag, cres = vani_configure_buffered(d, fmt, period_frames, buffer_frames);
     if (is_ok(cres_tag) == 0) { return Err(cres); }
     return vani_set_sw_params(d,
-      period_frames * 2,   # start_threshold
+      _vani_casual_start_threshold(vani_direction(d), period_frames),
       buffer_frames,        # stop_threshold
       period_frames);       # avail_min
 }
 
-# Suspend recovery — try resume, fall back to prepare on -ENOSYS.
+# Suspend recovery: RESUME, and when that fails, PREPARE only if the
+# stream needs it. RESUME fails -ENOSYS on a SUSPENDED stream whose
+# driver lacks SNDRV_PCM_INFO_RESUME (HDA and USB-audio, so the prepare
+# is the normal path there), and -EBADFD on a stream that was never
+# suspended; _vani_resume_needs_prepare tells them apart from the state
+# (1.3.1 — through 1.3.0 any RESUME error re-prepared, which dropped a
+# PREPARED stream's queued frames and failed a RUNNING one). An unplugged
+# device answers VANI_ERR_DISCONNECTED.
 fn vani_resume(d): i64 {
     if (d == 0) { return vani_err_result(VANI_ERR_DEVICE_INVALID); }
     var h = vani_audio_handle(d);
     var r = audio_resume(h);
     if (r >= 0) { return vani_ok(d); }
-    # -ENOSYS (-38) → kernel doesn't implement RESUME for this driver.
+    var st = _vani_state_probe(h);
+    if (st == SND_PCM_STATE_DISCONNECTED) {
+        return vani_err_result(VANI_ERR_DISCONNECTED);
+    }
+    if (!_vani_resume_needs_prepare(st)) { return vani_ok(d); }
     var pr = audio_prepare(h);
     if (pr < 0) { return vani_err_result(VANI_ERR_PREPARE); }
     return vani_ok(d);
@@ -306,6 +489,19 @@ fn vani_start(d): i64 {
 # Err, so the caller read that integer as the TAG: a device in state SETUP
 # (1) read as Err, and so did any non-zero drain/drop status.
 # CHANGELOG [1.2.8].
+#
+# On Linux, DROP leaves the PCM in SETUP, discarding what was queued, and
+# a playback DRAIN blocks until the queued audio has played out and then
+# leaves SETUP. A capture DRAIN returns at once: vani_record keeps
+# returning the frames already captured, then Ok(0), then
+# VANI_ERR_READ — call vani_prepare only after that, or the tail is lost.
+# In SETUP a vani_play / vani_record fails with VANI_ERR_WRITE /
+# VANI_ERR_READ until vani_prepare(d) — the handle is fine, the stream is
+# just stopped. vani does not prepare on its own: a drop from a control
+# thread must stop a writer blocked in vani_play, not be undone by it.
+# agnos has no SETUP state (drain plays out, drop re-arms the stream), so
+# a play after either succeeds there and vani_prepare is a no-op;
+# portable code still calls it.
 fn vani_drain(d): i64 {
     if (d == 0) { return vani_err_result(VANI_ERR_DEVICE_INVALID); }
     var r = audio_drain(vani_audio_handle(d));
@@ -320,12 +516,13 @@ fn vani_drop(d): i64 {
     return vani_ok(d);
 }
 
-# Ok payload is the raw SND_PCM_STATE_* value, or -1 when the STATUS
-# query itself failed (what audio_get_state reports); vani_state_typed
-# maps -1 to VANI_STATE_UNKNOWN.
+# Ok payload is the raw SND_PCM_STATE_* value — SND_PCM_STATE_DISCONNECTED
+# (8) once the card is gone (1.3.1; it read -1 then) — or -1 when the
+# STATUS query failed for any other reason; vani_state_typed maps -1 to
+# VANI_STATE_UNKNOWN.
 fn vani_state(d): i64 {
     if (d == 0) { return vani_err_result(VANI_ERR_DEVICE_INVALID); }
-    return vani_ok(audio_get_state(vani_audio_handle(d)));
+    return vani_ok(_vani_state_probe(vani_audio_handle(d)));
 }
 
 # ================================================================
@@ -338,7 +535,7 @@ fn vani_state(d): i64 {
 # typo surface where the explicit direction disagrees with the
 # descriptor's. The yukti `AudioDirection` enum is bit-for-bit
 # identical to vani's `VaniDirection`, so the value passes through
-# to `_vani_device_wrap` without translation.
+# to `_vani_open_dir` without translation.
 #
 # Pinned by `test_yukti_direction_matches_vani_direction` (1:1
 # encoding) and `test_open_yukti_descriptor_accessor_projection`
@@ -354,12 +551,10 @@ fn vani_open_yukti(desc): i64 {
     var dev  = yukti_audio_device(desc);
     var dir  = yukti_audio_direction(desc);
     if (dir == YUKTI_AUDIO_PLAYBACK) {
-        return _vani_device_wrap(
-          audio_open_playback(card, dev), card, dev, dir);
+        return _vani_open_dir(card, dev, dir);
     }
     if (dir == YUKTI_AUDIO_CAPTURE) {
-        return _vani_device_wrap(
-          audio_open_capture(card, dev), card, dev, dir);
+        return _vani_open_dir(card, dev, dir);
     }
     return vani_err_result_msg(VANI_ERR_YUKTI_DESCRIPTOR,
       "yukti direction out of range");
@@ -374,22 +569,217 @@ fn vani_open_yukti(desc): i64 {
 #
 # Strategy:
 #   1. Query device capabilities once via audio_query_caps.
-#   2. RATE     — clamp preferred to [min, max]; if min==max use
-#                 that exact value (typical for fixed-rate cards).
-#   3. CHANNELS — clamp preferred to [min, max].
-#   4. FORMAT   — preferred bit set? use it. Otherwise walk
-#                 quality preference S32 → S24 → S16 → S8 → U8.
-#   5. Build a fresh VaniFormat from the negotiated values.
+#   2. CHANNELS — clamp preferred into the refined interval, honouring
+#                 its open / empty flags (1.2.2).
+#   3. RATE     — likewise; a fixed-rate card's single value is the pick.
+#   4. FORMAT   — preferred bit set AND a format vani can program? use
+#                 it. Otherwise walk quality preference
+#                 S32 → S24 → S16 → S8 → U8.
+#   5. VERIFY   — HW_REFINE the exact (format, channels, rate) box, the
+#                 request vani_configure will send. Refused → move
+#                 channels, then rate, to the nearest value the device
+#                 accepts (_vani_near_channels / _vani_near_rate).
+#   6. Build the VaniFormat.
 #
-# Cheap (one ioctl, one alloc). Doesn't recurse / iterate.
+# Errors name the dimension (1.3.1): VANI_ERR_CHANNELS_UNSUPPORTED /
+# VANI_ERR_RATE_UNSUPPORTED when no channel count / rate is usable,
+# VANI_ERR_FORMAT_UNSUPPORTED when no sample format is — through 1.3.0
+# all three were FORMAT_UNSUPPORTED, and the two specific codes, public
+# since v0.2.0, were produced by no path. VANI_ERR_HW_PARAMS when the
+# device offers no interleaved read/write access (the only access vani
+# programs), or could not be asked — any refine failure other than
+# -EINVAL, at any step, goes through _vani_refine_err (which names
+# -EBADFD / -EBUSY and turns -ENODEV into VANI_ERR_DISCONNECTED). Only
+# -EINVAL means "the device accepts nothing in this box".
+#
+# Two ioctls when the clamped pick is accepted (the common case), at
+# most nine when it is not; HW_REFINE changes no device state. Through
+# 1.3.0 negotiate stopped after step 4 (one ioctl), and so answered Ok
+# for formats HW_PARAMS refuses — see below.
+#
+# Precondition (Linux >= 7.4): the stream must be OPEN, SETUP or
+# PREPARED, as audio_query_caps says. Negotiate before vani_prepare or
+# after vani_drop, never concurrently with a transfer.
+
+# ----------------------------------------------------------------
+# Step 5 — a refined interval is a HULL, not a set (1.3.1)
+# ----------------------------------------------------------------
+# snd_pcm_hw_rule_rate (sound/core/pcm_native.c) refines RATE through
+# snd_interval_list, which keeps [lowest, highest] of the listed rates
+# that survive — the convex hull. A codec listing 44100 / 48000 / 96000
+# / 192000 reports RATE = [44100, 192000], and 88200 — inside it, listed
+# nowhere — is refused by HW_PARAMS with -EINVAL. CHANNELS is a hull too
+# wherever a driver adds snd_pcm_hw_constraint_step: HDA analog
+# multi-out and HDMI use step 2, so 3 lies inside [2, 8] and is still
+# refused, and USB-audio's channel rule keeps the hull of its
+# altsettings. Steps 2-3 clamp into those hulls; through 1.3.0 nothing
+# checked the result, so negotiate answered Ok(88200) or Ok(3 channels)
+# and vani_configure then failed VANI_ERR_HW_PARAMS. (The 1.2.2
+# open/empty-flag fix made the clamp honour each interval's endpoints;
+# it could not make a hull into the set.)
+
+# HW_REFINE's refusals, named. -ENODEV (19): the card is gone. -EBADFD
+# (77): the stream is not OPEN / SETUP / PREPARED (Linux >= 7.4), or is
+# DISCONNECTED. -EBUSY (16): a transfer is in flight on this handle
+# (7.4's buffer-access lock). Every other failure stays the plain
+# VANI_ERR_HW_PARAMS it was through 1.3.0. Pure: no ioctl, no handle.
+fn _vani_refine_err(r): i64 {
+    if (r == 0 - 19) {
+        return vani_err_result(VANI_ERR_DISCONNECTED);
+    }
+    if (r == 0 - 77) {
+        return vani_err_result_msg(VANI_ERR_HW_PARAMS,
+          "HW_REFINE refused: stream not OPEN, SETUP or PREPARED, or disconnected");
+    }
+    if (r == 0 - 16) {
+        return vani_err_result_msg(VANI_ERR_HW_PARAMS,
+          "HW_REFINE refused: a transfer is in flight on this handle");
+    }
+    return vani_err_result(VANI_ERR_HW_PARAMS);
+}
+
+# Constrain an interval to the closed integer range [lo, hi]. The range
+# twin of _hwp_interval_set_exact, with the same u32 guard. Returns -1
+# on a range that does not fit.
+fn _vani_interval_set_range(hwp, int_idx, lo, hi): i64 {
+    if (lo < 0)          { return 0 - 1; }
+    if (hi > 4294967295) { return 0 - 1; }
+    if (lo > hi)         { return 0 - 1; }
+    var ioff = _hwp_interval_off(int_idx);
+    store32(hwp + ioff + 0, lo);
+    store32(hwp + ioff + 4, hi);
+    store32(hwp + ioff + 8, SND_INTERVAL_INTEGER);
+    return 0;
+}
+
+# Fill `hwp` with the box FORMAT = fmt, CHANNELS in [c_lo, c_hi], RATE in
+# [r_lo, r_hi], ACCESS and SUBFORMAT as audio_set_params_fmt sets them —
+# so an exact box is byte-for-byte the constraint set vani_configure
+# sends to HW_PARAMS, minus period / buffer. Pure; -1 when a value does
+# not fit its field.
+fn _vani_refine_box_fill(hwp, fmt, c_lo, c_hi, r_lo, r_hi): i64 {
+    var ch_slot   = SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+    var rate_slot = SNDRV_PCM_HW_PARAM_RATE     - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+    _hwp_init_any(hwp);
+    _hwp_mask_set_value(hwp,
+      SNDRV_PCM_HW_PARAM_ACCESS - SNDRV_PCM_HW_PARAM_FIRST_MASK,
+      SND_PCM_ACCESS_RW_INTERLEAVED);
+    var fr = _hwp_mask_set_value(hwp,
+      SNDRV_PCM_HW_PARAM_FORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK, fmt);
+    if (fr < 0) { return 0 - 1; }
+    _hwp_mask_set_value(hwp,
+      SNDRV_PCM_HW_PARAM_SUBFORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK,
+      SND_PCM_SUBFORMAT_STD);
+    if (_vani_interval_set_range(hwp, ch_slot, c_lo, c_hi) < 0)   { return 0 - 1; }
+    if (_vani_interval_set_range(hwp, rate_slot, r_lo, r_hi) < 0) { return 0 - 1; }
+    return 0;
+}
+
+# One HW_REFINE of that box: 0 with the kernel's refined view in `hwp`,
+# -22 (-EINVAL) when the device accepts nothing in it — the kernel's own
+# answer, and this fn's for a box whose values do not fit their fields —
+# or the ioctl's other negative errno when the question could not be
+# asked (the card is gone, the stream is not OPEN / SETUP / PREPARED, a
+# transfer is in flight). The walk below treats only -22 as "not
+# accepted" and aborts on anything else (1.3.1).
+fn _vani_refine_box(fd, hwp, fmt, c_lo, c_hi, r_lo, r_hi): i64 {
+    if (_vani_refine_box_fill(hwp, fmt, c_lo, c_hi, r_lo, r_hi) < 0) {
+        return 0 - 22;
+    }
+    return _audio_ioctl(fd, SNDRV_PCM_IOCTL_HW_REFINE, hwp);
+}
+
+# The nearer of two probe answers to `want` — `up` the nearest accepted
+# value at or above it, `down` at or below, -1 for a probe that found
+# none. Ties go up, as alsa-lib's snd_pcm_hw_param_set_near does. -1
+# when both are -1. Pure.
+fn _vani_pick_nearest(want, up, down): i64 {
+    if (up < 0)   { return down; }
+    if (down < 0) { return up; }
+    if ((up - want) <= (want - down)) { return up; }
+    return down;
+}
+
+# Nearest channel count to `want` that the device accepts with FORMAT =
+# fmt, RATE left free. The exact value first; refused, the alsa-lib
+# set_near probe: refine CHANNELS = [want, UINT_MAX] and read the new
+# minimum (the nearest accepted count above), refine [0, want] and read
+# the new maximum (the nearest below). -22 when it accepts none; any
+# other negative is a refine that could not be asked, passed up as is.
+fn _vani_near_channels(fd, hwp, fmt, want): i64 {
+    var top  = 4294967295;
+    var slot = SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+    var r = _vani_refine_box(fd, hwp, fmt, want, want, 0, top);
+    if (r >= 0) { return want; }
+    if (r != 0 - 22) { return r; }
+    var up = 0 - 1;
+    r = _vani_refine_box(fd, hwp, fmt, want, top, 0, top);
+    if (r >= 0) {
+        up = _hwp_interval_lo(hwp, slot);
+    } else {
+        if (r != 0 - 22) { return r; }
+    }
+    var down = 0 - 1;
+    r = _vani_refine_box(fd, hwp, fmt, 0, want, 0, top);
+    if (r >= 0) {
+        down = _hwp_interval_hi(hwp, slot);
+    } else {
+        if (r != 0 - 22) { return r; }
+    }
+    var pick = _vani_pick_nearest(want, up, down);
+    if (pick < 0) { return 0 - 22; }
+    return pick;
+}
+
+# Nearest rate to `want` that the device accepts with FORMAT = fmt and
+# CHANNELS = ch, by the same probe. A refined endpoint is a bound, not a
+# promise, so a moved rate is confirmed with one more exact refine.
+# Returns a rate the exact box accepts, -22 when there is none, or the
+# errno of a refine that could not be asked.
+fn _vani_near_rate(fd, hwp, fmt, ch, want): i64 {
+    var top  = 4294967295;
+    var slot = SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+    var r = _vani_refine_box(fd, hwp, fmt, ch, ch, want, want);
+    if (r >= 0) { return want; }
+    if (r != 0 - 22) { return r; }
+    var up = 0 - 1;
+    r = _vani_refine_box(fd, hwp, fmt, ch, ch, want, top);
+    if (r >= 0) {
+        up = _hwp_interval_lo(hwp, slot);
+    } else {
+        if (r != 0 - 22) { return r; }
+    }
+    var down = 0 - 1;
+    r = _vani_refine_box(fd, hwp, fmt, ch, ch, 0, want);
+    if (r >= 0) {
+        down = _hwp_interval_hi(hwp, slot);
+    } else {
+        if (r != 0 - 22) { return r; }
+    }
+    var pick = _vani_pick_nearest(want, up, down);
+    if (pick < 0) { return 0 - 22; }
+    r = _vani_refine_box(fd, hwp, fmt, ch, ch, pick, pick);
+    if (r < 0) { return r; }
+    return pick;
+}
 
 fn _negotiate_format_pick(hwp, preferred_fmt): i64 {
     # Mask slot = param - FIRST_MASK, symmetric with the interval
     # slots above. See the note in src/alsa.cyr's mask writers.
     var fmt_mask_idx = SNDRV_PCM_HW_PARAM_FORMAT
     - SNDRV_PCM_HW_PARAM_FIRST_MASK;
-    if (_hwp_mask_has_bit(hwp, fmt_mask_idx, preferred_fmt)) {
-        return preferred_fmt;
+    # Honour `preferred` only when vani can program it: the formats
+    # _alsa_bits_for_format knows are exactly the ones
+    # audio_set_params_fmt accepts. Through 1.3.0 any set bit was taken,
+    # so a preferred format vani does not name (S24_3LE = 32, on a USB
+    # DAC that lists it) came back Ok with bit_depth 0, which
+    # vani_configure then refused, and the walk below never ran. (The
+    # kernel refines only the low 64 mask bits; bits 64-255 come back as
+    # vani set them, all ones, which this gate also keeps out.)
+    if (_alsa_bits_for_format(preferred_fmt) != 0) {
+        if (_hwp_mask_has_bit(hwp, fmt_mask_idx, preferred_fmt)) {
+            return preferred_fmt;
+        }
     }
     if (_hwp_mask_has_bit(hwp, fmt_mask_idx, SND_PCM_FORMAT_S32_LE)) {
         return SND_PCM_FORMAT_S32_LE;
@@ -409,18 +799,24 @@ fn _negotiate_format_pick(hwp, preferred_fmt): i64 {
     return 0 - 1;
 }
 
-fn vani_format_negotiate(d, preferred): i64 {
-    if (d == 0)         { return vani_err_result(VANI_ERR_DEVICE_INVALID); }
-    if (preferred == 0) { return vani_err_result(VANI_ERR_FORMAT_UNSUPPORTED); }
-
-    var hwp[608];
-    var r = audio_query_caps(vani_audio_handle(d), &hwp);
-    if (r < 0) {
-        return vani_err_result(VANI_ERR_HW_PARAMS);
-    }
-
+# Steps 2-4 and 6 on an already-refined `hwp`: clamp channels and rate
+# into their hulls, pick the format, build the VaniFormat. Pure — no
+# ioctl — so the suite reaches every arm with a hand-built struct; the
+# caller verifies the pick against the device (step 5).
+fn _vani_negotiate_pick(hwp, preferred): i64 {
     var ch_slot   = SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
     var rate_slot = SNDRV_PCM_HW_PARAM_RATE     - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+    var acc_mask  = SNDRV_PCM_HW_PARAM_ACCESS   - SNDRV_PCM_HW_PARAM_FIRST_MASK;
+
+    # vani programs RW_INTERLEAVED and nothing else. The kernel offers it
+    # only when the driver sets SNDRV_PCM_INFO_INTERLEAVED
+    # (snd_pcm_hw_constraints_complete), so a non-interleaved-only device
+    # (RME HDSP / HDSPM / 9652) is refused here, by name, instead of by a
+    # verify step that would blame the channel count (1.3.1).
+    if (!_hwp_mask_has_bit(hwp, acc_mask, SND_PCM_ACCESS_RW_INTERLEAVED)) {
+        return vani_err_result_msg(VANI_ERR_HW_PARAMS,
+          "device offers no interleaved read/write access");
+    }
 
     # _hwp_interval_clamp honours the openmin / openmax / empty flags the
     # kernel sets on each interval; the plain _clamp this used through
@@ -428,27 +824,68 @@ fn vani_format_negotiate(d, preferred): i64 {
     # could return an endpoint the device had explicitly excluded. It
     # returns -1 when the interval is empty or inverted, which is a real
     # "this device cannot do it" answer rather than a pick.
-    var ch_pick = _hwp_interval_clamp(&hwp, ch_slot,
+    var ch_pick = _hwp_interval_clamp(hwp, ch_slot,
       vani_format_channels(preferred));
     if (ch_pick < 0) {
-        return vani_err_result_msg(VANI_ERR_FORMAT_UNSUPPORTED,
+        return vani_err_result_msg(VANI_ERR_CHANNELS_UNSUPPORTED,
           "device advertises no usable channel count");
     }
 
-    var rate_pick = _hwp_interval_clamp(&hwp, rate_slot,
+    var rate_pick = _hwp_interval_clamp(hwp, rate_slot,
       vani_format_rate(preferred));
     if (rate_pick < 0) {
-        return vani_err_result_msg(VANI_ERR_FORMAT_UNSUPPORTED,
+        return vani_err_result_msg(VANI_ERR_RATE_UNSUPPORTED,
           "device advertises no usable rate");
     }
 
-    var fmt_pick = _negotiate_format_pick(&hwp, vani_format_alsa(preferred));
+    var fmt_pick = _negotiate_format_pick(hwp, vani_format_alsa(preferred));
     if (fmt_pick < 0) {
         return vani_err_result(VANI_ERR_FORMAT_UNSUPPORTED);
     }
     var bits_pick = _alsa_bits_for_format(fmt_pick);
-
     return vani_ok(vani_format_new(rate_pick, ch_pick, bits_pick, fmt_pick));
+}
+
+fn vani_format_negotiate(d, preferred): i64 {
+    if (d == 0)         { return vani_err_result(VANI_ERR_DEVICE_INVALID); }
+    if (preferred == 0) { return vani_err_result(VANI_ERR_FORMAT_UNSUPPORTED); }
+
+    var h = vani_audio_handle(d);
+    var hwp[608];
+    var r = audio_query_caps(h, &hwp);
+    if (r < 0) { return _vani_refine_err(r); }
+
+    var pt, pf = _vani_negotiate_pick(&hwp, preferred);
+    if (is_ok(pt) == 0) { return Err(pf); }
+
+    # Step 5. The clamps landed inside each hull; ask whether the device
+    # takes the exact triple (hwp is reused — the picks are taken). A
+    # moved pick is written back into the fresh VaniFormat the pick
+    # built, which nothing else has seen yet.
+    var fmt_pick  = vani_format_alsa(pf);
+    var ch_pick   = vani_format_channels(pf);
+    var rate_pick = vani_format_rate(pf);
+    var fd = audio_fd(h);
+    var exact = _vani_refine_box(fd, &hwp, fmt_pick, ch_pick, ch_pick,
+      rate_pick, rate_pick);
+    if (exact < 0) {
+        if (exact != 0 - 22) { return _vani_refine_err(exact); }
+        ch_pick = _vani_near_channels(fd, &hwp, fmt_pick, ch_pick);
+        if (ch_pick == 0 - 22) {
+            return vani_err_result_msg(VANI_ERR_CHANNELS_UNSUPPORTED,
+              "device accepts no channel count with this format");
+        }
+        if (ch_pick < 0) { return _vani_refine_err(ch_pick); }
+        rate_pick = _vani_near_rate(fd, &hwp, fmt_pick, ch_pick, rate_pick);
+        if (rate_pick == 0 - 22) {
+            return vani_err_result_msg(VANI_ERR_RATE_UNSUPPORTED,
+              "device accepts no rate with this format and channel count");
+        }
+        if (rate_pick < 0) { return _vani_refine_err(rate_pick); }
+        store64(pf, rate_pick);
+        store64(pf + 8, ch_pick);
+    }
+    return vani_ok(pf);
 }
 
 # Convenience: query whether an exact format is supported on this
@@ -458,13 +895,23 @@ fn vani_format_negotiate(d, preferred): i64 {
 # -1 for a format with rate or channels <= 0 (and for a device with no
 # PCM handle), so `if (vani_format_is_supported(d, f))` read such a
 # format as supported. CHANGELOG [1.2.10].
+#
+# It asks about the VaniFormat's OWN format (1.3.1). Through 1.3.0 it
+# passed the bit depth, and the raw layer asked about the width's default
+# format instead — S8 for U8, S16_LE for S16_BE, S32_LE for FLOAT_LE — so
+# it could answer true for a format vani_configure then failed to
+# program, the 1.2.0 H-4 class that configure itself had left behind.
+#
+# false also when the question could not be asked: a closed device, or
+# (Linux >= 7.4) a stream that is not OPEN / SETUP / PREPARED — see
+# audio_query_caps. Ask before vani_prepare or after vani_drop.
 fn vani_format_is_supported(d, fmt): bool {
     if (d == 0)   { return false; }
     if (fmt == 0) { return false; }
-    var r = audio_can_set_params(
+    var r = _audio_can_set_params_fmt(
       vani_audio_handle(d),
       vani_format_rate(fmt),
       vani_format_channels(fmt),
-      vani_format_bit_depth(fmt));
+      vani_format_alsa(fmt));
     return r == 1;
 }

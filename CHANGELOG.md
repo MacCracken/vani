@@ -7,6 +7,335 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] — 2026-12-06
+
+The deep review / audit / hardening / optimization sweep. A multi-agent review of all of `src/`
+(10 lens finders, 5 region deep-reads, a completeness critic, every finding adversarially
+verified by a refute-first reproduction and an impact judge) produced **101 findings — 100
+confirmed, 1 contested, 0 refuted**; 99 are repaired here, 1 is declined and 1 deferred. A
+second review workflow then attacked the repairs: it found no wrong fix, two new bugs (both
+fixed below), comments the repairs made or left false, and that most repairs could be reverted
+with the suite still green — so this release also adds a fake-kernel suite and an agnos host
+model, and **61 mutants, each re-introducing one repaired defect, now all fail CI**. The full
+table, with each finding's disposition, is in
+[`docs/audit/2026-12-06-v1.3.1-audit.md`](docs/audit/2026-12-06-v1.3.1-audit.md).
+
+No public fn added, removed or re-aritied (API snapshots 109 / 25 unchanged); the pin stays
+cyrius 6.7.18 and the bundles' toolchain floor is unchanged (core ≥ 6.7.3, full ≥ 6.7.16,
+re-measured). Several fixes change what a frozen fn answers in a case that was wrong — each is
+listed under **Changed**, with what a consumer that depended on the old answer must do.
+
+### Fixed — transfers and recovery
+
+- **`vani_play` / `vani_record` refuse a handle of the other direction** with
+  `VANI_ERR_DEVICE_INVALID` before any ioctl (R1-01). The kernel moves frames in the
+  *substream's* direction whatever the ioctl says, so `vani_play` on a capture handle filled the
+  caller's buffer with microphone input and returned `Ok(n)`, and `vani_record` on a playback
+  handle played it. The ring wrappers inherit the refusal; a 0-frame call is still `Ok(0)`.
+- **An unplugged card now reports `VANI_ERR_DISCONNECTED`** (R1-02). After `snd_card_disconnect`
+  every ioctl on the fd answers `-ENODEV` (and one on a DISCONNECTED substream `-EBADFD`), so the
+  STATUS read after a failed transfer failed too and state 8 was never seen — an unplug came back
+  as `VANI_ERR_WRITE` / `READ`, and `vani_state_typed` as UNKNOWN, despite 1.2.1's entry. A private
+  `_vani_state_probe` maps those two errnos to DISCONNECTED (used by both transfers, `vani_resume`,
+  `vani_state` and `vani_state_typed`), and the classifier treats a `-ENODEV` transfer as GONE.
+  `audio_get_state` keeps its `-1` contract.
+- **`-EINTR` reissues once** (R1-10): a handler without `SA_RESTART` interrupting the kernel's wait
+  before a frame moved was classified as a fatal `VANI_ERR_WRITE` / `READ`. New
+  `VANI_RECOVERY_REISSUE` (RUNNING / PREPARED only, after the state rows); one reissue, then the
+  reissue's own result is classified, so an XRUN during the handler still re-prepares.
+- **An over-cap transfer is a short transfer** (R4-01): `vani_play` / `vani_record` ask for at most
+  `AUDIO_FRAMES_MAX`; the raw layer's argument refusal used to reach the device-state classifier
+  and end as `VANI_ERR_WRITE` / `READ` (after a needless re-prepare in XRUN).
+- **The ring transfers check the kernel's frame size** (R3-01): a HW_PARAMS re-run through
+  `vani_audio_handle(d)` changed the raw handle's cache but not the device's VaniFormat, so READI
+  wrote past the scratch buffer and WRITEI read past it. A mismatch is now
+  `Err(VANI_ERR_FORMAT_UNSUPPORTED, "device frame size differs from its VaniFormat")`.
+- **`vani_record_to_ring(d, rb, 0)` on a ring with room is `Ok(0)`** (R1-22); `BUFFER_FULL` still
+  answers first whenever the ring cannot take a frame.
+- **`vani_resume` prepares only a stream that needs it** (R1-27): RESUME fails `-EBADFD` on a stream
+  that was never suspended, and the unconditional fallback dropped a PREPARED stream's queued
+  frames, failed a RUNNING one and unpaused a PAUSED one. A pure `_vani_resume_needs_prepare`
+  decides; an unplugged device answers `VANI_ERR_DISCONNECTED`.
+- **`vani_configure_casual` starts capture on the first read** (R1-03): a 2-period
+  `start_threshold` meant a period-sized `vani_record` never started the stream (`-EIO` →
+  `Err(READ)`), and an overrun's re-prepare stalled the same way.
+- **The latency presets size the period on the driver's 128-byte grain** (R2-01): snd-hda-intel
+  steps `PERIOD_BYTES` / `BUFFER_BYTES` by 128 on AMD, ATI/NVIDIA HDMI, Creative, Intel HSW/BDW
+  HDMI and NVL controllers, so `vani_configure_casual(vani_format_cd())` (720 frames = 2880 B) and
+  mono low-latency failed `HW_PARAMS` with `-EINVAL`. The grain is 128 / gcd(128, bytes per
+  frame), never below the old 16 frames; 48 kHz stereo keeps 480 / 768.
+
+### Fixed — errors and observability
+
+- **An Err no longer allocates** (R1-15): every `vani_err_result` took 16 never-freed bytes from the
+  bump heap, so a loop that kept getting an Err (ring backpressure, a dead device) grew the heap
+  without bound. It now returns a shared, read-only record per code; `vani_err_result_msg` still
+  builds a fresh one.
+- **An Err survives a refused allocation** (R5-03): `vani_err_new` stored through an unchecked
+  `alloc`, so every guard that fails closed on an exhausted heap crashed in the Err it built. A
+  static per-code fallback record now serves; `_vani_device_wrap` closes the PCM it was handed
+  when its own allocation fails.
+- **`vani_result_unwrap(Err)` ends the process** (R2-03): it called `exit(2)`, which ends only the
+  calling thread once a thread exists — a worker's unwrap left the process running (exit 0), a
+  main-thread unwrap with a live worker hung it. Now `exit_group(2)`.
+- **`vani_observability_enable` pays sakshi's clock init up front** (R2-04): sakshi initialises its
+  clock at the first event, which was vani's first failing call — a 10–80 ms calibration stall on
+  the audio thread, and on x86 without an invariant TSC (QEMU TCG, KVM without `+invtsc`) an
+  `exit(1)` of that thread. Enable now runs the init itself and **returns -1 and stays off** when
+  the TSC is not invariant. Uses two sakshi privates; filed upstream as sakshi
+  `docs/development/issues/2026-12-06-first-event-exits-without-invariant-tsc.md`.
+- **Detail-carrying Errs log their detail** (R2-11): one event, `"name: detail"` (bounded), through
+  the same per-level sakshi calls so a consumer's compile-time ceiling still holds. Through 1.3.0
+  every one of the mixer's 23 detailed Errs logged only "mixer element error".
+
+### Fixed — configure, negotiate and the raw layer
+
+- **Values that do not fit the kernel's u32 fields, and negative sizes, are refused** before any
+  ioctl (R1-05, R2-07), on every target. They used to reach HW_PARAMS as "any": the kernel chose its
+  own rate / channel count / period, the call returned 0, and the handle cached the caller's value.
+  Every struct-builder result is now checked.
+- **A failed re-configure the kernel undid reads as unconfigured** (R1-08): HW_PARAMS failures past
+  its state check put the substream back in OPEN and free its buffer; the raw handle's cache (and
+  then the VaniFormat) is cleared when the state after the failure says so (OPEN, DISCONNECTED or
+  unreadable). Argument refusals and the early `-EBADFD` / `-EBUSY` refusals keep the old
+  configuration.
+- **`vani_format_negotiate` verifies its pick** (R1-04, R2-02): a refined interval is a hull, not a
+  set — rate lists (`snd_interval_list`) and step rules (HDA multi-out and HDMI channels step 2,
+  USB-audio altsettings) leave interior values HW_PARAMS refuses, so negotiate answered `Ok(88200)`
+  or `Ok(3 channels)` for formats `vani_configure` then failed. It now HW_REFINEs the exact
+  (format, channels, rate) box and, refused, moves channels then rate to the nearest accepted value
+  (two ioctls in the common case, at most nine). Only `-EINVAL` means "not accepted": any other
+  refine failure, at any step, ends the walk through `_vani_refine_err` (an unplug mid-walk is
+  `VANI_ERR_DISCONNECTED`, not a channel-count error), and a device that offers no interleaved
+  read/write access is refused by name (`VANI_ERR_HW_PARAMS`). It also honours the preferred format
+  only when vani can program it (R1-07), and names the dimension: **`VANI_ERR_CHANNELS_UNSUPPORTED`
+  / `VANI_ERR_RATE_UNSUPPORTED`**, public since v0.2.0 and produced by no path until now (R2-10).
+  A refine the kernel refused names why (R2-06).
+- **`vani_format_is_supported` asks about the VaniFormat's own format** (R1-16): it passed the bit
+  depth, so it asked about S8 for U8, S16_LE for S16_BE and S32_LE for FLOAT_LE.
+- **`audio_can_set_params` reports a refine it could not ask** as the ioctl's negative errno, as it
+  always documented (R1-06); only `-EINVAL` (no configuration fits) answers 0.
+- **`audio_set_sw_params` refuses `stop_threshold` 0** (R1-09): the kernel XRUNs whenever
+  avail ≥ stop_threshold, so 0 stopped the stream after every transfer while `vani_xrun_count`
+  climbed.
+- **`-1` marks a closed handle** (R1-17): fd 0 is a real descriptor (open() returns it when stdin
+  is closed) and slot 0 the first agnos slot, so with 0 as the marker a PCM or control node opened
+  as fd 0 was never closed, and on agnos a repeat `audio_close` freed the reopened stream.
+- **A busy PCM reports `VANI_ERR_DEVICE_BUSY`** (R1-26), not `DEVICE_OPEN`: the opens keep the
+  errno (`_audio_open_dir`); `audio_open_*` still fold every failure to the null handle.
+- **The open paths are allocation-safe and leak-free** (R1-19, R2-05): the device path is built on
+  the caller's stack (every attempt, a failed or busy one included, leaked 32 / 24 bytes), and a
+  refused handle allocation releases the fd / slot instead of storing through 0 and holding the
+  PCM busy.
+- **`vani_alsa_for(16 / 24 / 32, 0)` answers -1** (R1-28): no unsigned AlsaFormat is wider than 8
+  bits, and it returned the signed one.
+
+### Fixed — agnos
+
+- **`audio_set_params_fmt` refuses what the snd_config word cannot carry** (R1-30): the word is
+  `(bits << 8) | channels`, so S16_BE configured as S16_LE and played byte-swapped (the 1.2.0 H-4
+  class, fixed on Linux then), and 4098 / 65538 channels configured as stereo. A refused
+  re-configure — by the word or by the kernel — leaves the handle unconfigured, as a refused
+  HW_PARAMS does on Linux, so the writes answer `-EBADFD` instead of playing the refused shape.
+- **`audio_can_set_params` asks the kernel** (snd_config, which validates and stores nothing)
+  instead of answering 1 for every shape (R1-31). A closed handle answers -1, as on Linux; so do
+  prepare / start / resume / sw_params, the arms that make no syscall.
+- **Writes clamp to snd_write's 2^20-frame cap** — a short write, not `-1` (R1-32); **a write on a
+  handle no configure succeeded on answers `-EBADFD`** instead of playing frames × 4 bytes (R1-33).
+- **`audio_drop` discards** (R2-09): it was a no-op that returned 0, so up to ~341 ms of the old
+  audio kept playing. It now closes, re-opens and re-configures the stream.
+
+### Fixed — mixer
+
+- **Volume round-trips** (R1-11): set and get both truncated, so read-then-write-back lowered the
+  level one raw step per cycle. Both round to nearest; raw → percent → raw is stable after one step
+  on every range. On an element with fewer than 100 values a ±1% step can map back to the current
+  value — step by at least ceil(100 / (N − 1)) percent.
+- **Writes are values the kernel accepts** (R1-12): user elements and kernels with
+  `CONFIG_SND_CTL_INPUT_VALIDATION` refused values that are not a multiple of `integer.step`
+  (`-EINVAL`). The kernel tests `(u64)v % step`, which for a negative value is not "a multiple of
+  step" unless step is a power of two (on −100..0 step 5 it takes −96, −91, …, −1, 0). Percent now
+  maps onto the index of exactly the values that pass that test, so every write is accepted and
+  `set_volume(get_volume())` is stable — 1.3.1's first draft rounded and then snapped to the
+  nearest multiple, which the repair review caught creeping up a step per cycle.
+- **Unusable ranges are refused** (R1-58): an inverted or wrapping range made `get_volume` divide
+  `LONG_MIN` by -1 — SIGFPE.
+- **`vani_mixer_set_mute` refuses `muted` outside 0..1** (R1-18); every other value meant unmute.
+- **An unplugged card reports `VANI_ERR_DISCONNECTED`** (R2-12), not the "mixer element error" a
+  misspelled name gets.
+
+### Added
+
+- `VANI_RECOVERY_REISSUE` (= 5, after the existing `VaniRecovery` rows): the classifier's answer for
+  `-EINTR` on a RUNNING / PREPARED stream.
+- Enum constants for the new internals: `AUDIO_AGNOS_WRITE_MAX` (`AudioBounds`, snd_write's
+  2^20-frame cap), `VANI_MIXER_MAX_SPAN` (`VaniMixerRange`, 2^56) and the `VaniMixerLattice`
+  offsets (`VANI_LAT_*`). No fn — the API snapshots stay 109 / 25.
+- `tests/tcyr/vani_fake_kernel.tcyr`, `tests/agnos/` and `scripts/agnos-model-test.sh` (see
+  **Tests**).
+
+### Changed — behaviour a consumer may notice
+
+Each of these replaces a wrong answer; nothing that worked correctly changes.
+
+- Wrong-direction `vani_play` / `vani_record`: `VANI_ERR_DEVICE_INVALID` (was a transfer in the
+  substream's own direction and `Ok`).
+- Unplug: `VANI_ERR_DISCONNECTED` from the transfers, `vani_resume` and the mixer; `vani_state`'s
+  Ok payload is 8 (was -1). A busy PCM: `VANI_ERR_DEVICE_BUSY` (was `DEVICE_OPEN`).
+  Negotiate: `CHANNELS_UNSUPPORTED` / `RATE_UNSUPPORTED` where it said `FORMAT_UNSUPPORTED`;
+  `HW_PARAMS` (with a detail) for a device with no interleaved read/write access, and for a refine
+  that could not be asked mid-walk.
+- **Err payloads from `vani_err_result` are shared**: two Errs of one code are the same pointer.
+  Read a VaniErr, never write one.
+- `vani_observability_enable` can return -1 (no invariant TSC on x86); check it.
+- `audio_can_set_params` can return a negative errno where it returned 0; treat `== 1` as yes.
+- `audio_fd(h)` / `vani_mixer_fd(m)` read -1 after close (was 0).
+- `audio_set_sw_params(…, stop_threshold 0, …)` and out-of-range / negative HW_PARAMS values: -1.
+- `vani_alsa_for(>8, 0)`: -1. `vani_mixer_set_mute(…, 2)`: `MIXER_ELEM`. Mixer percentages round
+  to nearest, onto the values the element accepts.
+- agnos: a refused (re-)configure leaves the handle unconfigured; a closed handle answers -1 from
+  can_set and from prepare / start / resume / sw_params (they answered 1 / 0).
+- The casual preset's capture start threshold is 1; the presets' period rounds to a 128-byte grain
+  (44.1 kHz casual: 720 → 736 frames).
+- `vani_result_unwrap(Err)` ends every thread.
+- **`dist/vani.deps` gains `freelist`** (6 → 7 leaves): the device transfer scratch is now
+  `fl_alloc`'d and released by `vani_close` (R5-01) and on growth (R2-14); through 1.3.0 every open /
+  ring transfer / close cycle stranded a buffer the size of the ring fill.
+
+### Performance
+
+Same-session A/B against 1.3.0, min of three alternating rounds (`tests/bcyr/vani.bcyr`; the 1.3.1
+rows in `bench-history.csv`):
+
+| bench | 1.3.0 | 1.3.1 | |
+|---|---:|---:|---|
+| `ring_write_64b` | 148 ns | 27 ns | 5.5× — word copy over two runs (R1-20) |
+| `ring_write_read_64b` (was `ring_read_64b`) | 277 ns | 52 ns | 5.3× |
+| `ring_200ms_playback` (38,400 B fill) | 73.1 µs | 7.3 µs | 10× |
+| `hwp_init_any` | 898 ns | 216 ns | 4.2× — word zeroing (R1-38) |
+| `negotiate_format_pick` | 10 ns | 13 ns | +3 ns — the R1-07 programmability gate (configure-time) |
+| `alsa_for` | 3 ns | 4 ns | +1 ns — the R1-28 signed check |
+| `ring_read_only_64b` / `ring_peek_1920b` / `negotiate_format_pick_walk` | new | 27 / 366 / 53 ns | R1-56 |
+| all other rows | | | unchanged |
+
+One-off measurements in an earlier same-session A/B: a 1,920-byte gather (`_vani_ring_peek`, one
+10 ms period at 48 kHz stereo) 3,560 → 339 ns; `audio_get_state` on a descriptor that fails STATUS
+fast 510 → 330 ns (the 152-byte pre-zero is gone, R2-20). And a contiguous ring run now goes to
+the kernel in place (R1-37), so the common case skips the gather entirely.
+
+### Tests
+
+- **`tests/tcyr/vani.tcyr`: 945 → 1,296 assertions** on x86_64 and under qemu-aarch64 (1,287
+  under qemu64, where enable refuses and the observability rows take their shorter branch): a
+  regression test for every code repair, in six new groups ("1.3.1 …").
+- **`tests/tcyr/vani_fake_kernel.tcyr` (new, 111 assertions)** includes vani and then redefines
+  `_audio_ioctl`, `_audio_open_pcm` and `_vani_ctl_open` — cyrius resolves a duplicated fn to its
+  last definition — so the real transfer, recovery, configure, preset, negotiate, resume and mixer
+  code runs against a scripted kernel: the EINTR reissue, the DISCONNECTED probe, the over-cap
+  clamp, the ring wrappers (H-2 / H-5, in place vs scratch), the presets' observed period / buffer
+  / thresholds, the configure cache rules, the negotiate walk over rate lists and step-2 channels,
+  the exact-format refine, the mixer under the kernel's u64 step test, -ENODEV at every control
+  ioctl site, the busy-open errno. Nothing in `src/` or the bundles changes
+  ([ADR 0004](docs/adr/0004-recovery-policy-seam.md) addendum; the roadmap P2 "the
+  prepare→retry sequence is untested" closes with it).
+- **`tests/agnos/` + `scripts/agnos-model-test.sh` (new, 83 assertions)** run the agnos arms on
+  the host: a copy of `src/alsa.cyr` with `CYRIUS_TARGET_AGNOS` renamed, over a model of the snd
+  band checked against the real agnos kernel under QEMU.
+- **Negative controls**: 61 mutants, each re-introducing one repaired defect (or breaking one new
+  helper) in a scratch copy, are all killed by the suites above.
+- Repaired tests the review found unable to fail: the frame-bounds test passed `dev = 0` and never
+  reached its guards (R1-39); `_hwp_init_any` and `_ctl_elem_id_init` were checked on
+  already-zero memory (R1-42, R1-54); the preset test re-derived the arithmetic instead of
+  observing it (R1-49, `_vani_round_period` removed); the observability test's enabled path never
+  ran (R1-47 — now observed through sakshi's ring output); plus missing rows for the null-handle
+  playback entry points, close idempotence, DRAIN / DROP in the exhaustive tables, the ring
+  predicates one byte off each end, and every state name (R1-40 … R1-53, R4-04).
+- The 1 GiB ring row is pinned by allocator accounting, so the suite passes on memory-limited hosts
+  (R1-50).
+- Benches: `ring_read_64b` timed a write too — renamed `ring_write_read_64b` (the history rows
+  under the old name are that workload); new `ring_read_only_64b`, `ring_peek_1920b` and
+  `negotiate_format_pick_walk` (the old row returned at its first check), each timing only what
+  its name says (R1-56). 13 → 16 benches.
+
+### CI / tooling
+
+- **Every program is built on x86_64 and aarch64 (DCE)**, failing on a build error or any compiler
+  warning (R1-66) — through 1.3.0 only `smoke` was compiled.
+- **An agnos leg** builds `smoke` and `vanitone` with `--agnos`, failing on any warning (an
+  undefined function is only a warning there) (R1-35); ADR 0003 claimed one existed.
+- **The suite runs under qemu-aarch64 in CI** (R1-35), and under `qemu-x86_64 -cpu qemu64` — a
+  CPU without an invariant TSC, where `vani_observability_enable` must refuse (R2-04).
+- **New suites in CI**: `tests/tcyr/vani_fake_kernel.tcyr` (x86_64 and aarch64) and
+  `./scripts/agnos-model-test.sh` (see **Tests**).
+- **Program and tooling checks without hardware**: `busy_open` must exit 2 (SKIP) on a runner with
+  no `/dev/snd`; no program may print a failure across two streams; `version-bump.sh` must refuse
+  a CHANGELOG without `[Unreleased]` and a half-applied bump.
+- The version gate matches the release's own `## [X.Y.Z]` heading (R3-02); `version-bump.sh`
+  validates CHANGELOG.md before it writes VERSION, and refuses a half-applied re-run.
+
+### Programs
+
+- `latency_test`, `throughput` and `play_tone` fail on a short write, a recovered XRUN or a failed
+  drain — a short write is how the kernel reports an underrun or signal inside one blocking WRITEI,
+  and they printed PASS on one (R1-61, R1-64). `throughput` reports the sustained rate over play +
+  drain (its "fps" was ring prefill, R1-62). `busy_open` exits 2 with SKIP when no check ran
+  (R1-63). `vanitone` opens card 1 device 0 like every other program and checks PREPARE (R1-65).
+  `mixer_test` describes every listed element by its id and reads only those a name call reaches
+  (R1-57). Failure lines go to one stream (R1-67). `vanitone` fails on a failed drain.
+
+### Documentation
+
+- The name-only mixer calls reach index 0 of a MIXER element only — listed entries with index > 0
+  or on another interface are not reachable by name (R1-57; undocumented since 0.3.0; id-based
+  calls are a roadmap item). The element list is never freed (R1-59). `vani_drain` / `vani_drop`
+  leave the stream in SETUP — `vani_prepare` before the next transfer (R5-02).
+  `vani_err_is_recoverable`'s `false` means "no device-side recovery", not "the handle is dead"
+  (R1-25). HW_REFINE is answered only in OPEN / SETUP / PREPARED on Linux ≥ 7.4 (R2-06).
+  `audio_write_bytes` returns frames (R2-08). A short write is a positive count (R4-05).
+- Corrected: the `src/alsa.cyr` usage example (it passed a byte count to `audio_write` and skipped
+  PREPARE, R1-21), kernel-semantics comments (SW_PARAMS state rule and fields, RESUME, R1-14),
+  stale UAPI layouts and v0.x-era headers across `src/`, the programs and the suite (R1-23, R1-24,
+  R1-55, R1-60, R2-16 – R2-19, R4-03), README / overview / CONTRIBUTING / ci.yml (R1-29, R3-03,
+  R3-04), and CLAUDE.md's compiler notes (`var` is block-scoped on the 6.7.x pins, R1-69).
+  Architecture note 002 is marked resolved upstream; ADR 0003 carries a dated correction.
+
+### Security
+
+- `AUDIO_FRAMES_MAX` was recorded since 2026-04-30 as mitigating the "CVE-2025-40269 class". That
+  CVE is the USB-audio endpoint packet size at HW_PARAMS; the frame cap does not touch it, and vani
+  reaches it through HW_PARAMS on a USB-audio card, which only the kernel fix closes (R4-02). The
+  comment and the test name are corrected; the audit records the reclassification.
+
+### Verified
+
+- `cyrius lint` 0 warnings / 0 untracked deferrals, `cyrius fmt --check` clean, `cyrius vet`
+  clean, API surface 109 / 25, no mixed-return warnings; every program builds with DCE on x86_64
+  and aarch64 (and `vanitone` on agnos) with 0 warnings.
+- DCE smoke: x86_64 72,680 → **73,984 B**, aarch64 686,880 → **688,168 B**, agnos 72,240 →
+  **73,544 B**; PE 700,416 B, 0 warnings.
+- **Toolchain floor unchanged**, re-measured with the final bundles: core ≥ 6.7.3 (6.7.2 still
+  refuses `bool` returns), full ≥ 6.7.16 (6.7.15 still fails inside yukti).
+- **agnos runtime** (QEMU/KVM, agnos 1.57.19, intel-hda with WAV capture): every agnos repair
+  behaves as specified (`-EBADFD` unconfigured, S16_BE and 4098 channels refused, can_set only
+  48000 / 2 / 16, a 2^20+1 write short, drop discards the queued audio — the capture cuts a 1 s
+  tone 334 ms short — and re-arms, -1 after close); `vanitone` plays identically to 1.3.0 (1.502 →
+  1.503 s, RMS 4420.1, ~440.7 Hz, L == R).
+- **Downstream** on scratch copies with the final bundles: cyrius-doom (427 + 33 + 6),
+  cyrius-polyomino (340 + 2) and cyrius-bb (382 + 1) pass as with 1.3.0 (binaries
+  +0 / +16 / +8 B); dhvani, built with `CYRIUS_LOCAL=1`, passes its vani bridge
+  (`tests/playback.tcyr`, 147) and all 83 test files (6,854 assertions), per-file counts identical
+  to 1.2.10's. **Correction to 1.3.0's entry:** its dhvani run "through a `[deps.vani]` local
+  override" built the 1.2.10 tag — `cyrius build` / `test` build a dep's tag, not its local
+  `path`, unless `CYRIUS_LOCAL=1` is set — so it never compiled 1.3.0. Re-run with
+  `CYRIUS_LOCAL=1`, 1.3.0 passes the same 147 and 83 files (audit §6).
+
+### Notes
+
+- Declined: R1-34 (agnos opens ignore card / device by design — one output). Deferred: R1-68,
+  `: Result` return annotations for `cyrius header` (they weaken the two-value-bind check).
+  Roadmap follow-ups to two documented findings: id-based mixer calls (R1-57) and a non-minimal
+  default period for `vani_configure` (R1-13 — a policy change, so a minor).
+
 ## [1.3.0] — 2026-12-06
 
 The `: bool` minor: the predicates the roadmap held for a minor return `bool`, the pin moves to

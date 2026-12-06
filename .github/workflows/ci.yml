@@ -141,8 +141,8 @@ jobs:
         run: cyrius_api_surface --scope=project
 
       - name: Verify dist bundles are in sync with src/
-        # Both profiles regenerate cleanly. `core` is the playback-only
-        # subset (src/alsa.cyr) introduced in 0.9.1 — see
+        # Both profiles regenerate cleanly. `core` is the raw audio_* PCM
+        # subset (src/alsa.cyr, both directions) introduced in 0.9.1 — see
         # cyrius-doom/docs/proposals/vani-audio-core-profile.md.
         run: |
           cyrius distlib
@@ -210,8 +210,126 @@ jobs:
             echo "ERROR: build/vani_smoke-aarch64 is not an aarch64 ELF"; exit 1; }
           echo "vani_smoke-aarch64: $(wc -c < build/vani_smoke-aarch64) bytes"
 
+      - name: Build all programs (x86_64 + aarch64, DCE)
+        # Through 1.3.0 CI compiled programs/smoke.cyr alone; the nine
+        # real-hardware programs were only linted and fmt-checked, and
+        # lint's compiler pre-pass drops warnings — so a mixed-return or
+        # an undefined function in a program, or a break only the
+        # aarch64 build sees, passed every gate. A build failure or any
+        # compiler warning on stderr now fails the step. (1.3.1, R1-66.)
+        run: |
+          mkdir -p build
+          fail=0
+          for p in programs/*.cyr; do
+            n=$(basename "$p" .cyr)
+            for arch in x86_64 aarch64; do
+              flag=""; [ "$arch" = aarch64 ] && flag="--aarch64"
+              if ! CYRIUS_DCE=1 cyrius build $flag "$p" "build/prog_${n}_$arch" 2> "build/prog_${n}_$arch.err" > /dev/null; then
+                echo "::error::$p ($arch): build failed"; cat "build/prog_${n}_$arch.err"; fail=1
+              elif grep -q 'warning' "build/prog_${n}_$arch.err"; then
+                echo "::error::$p ($arch): compiler warning"; cat "build/prog_${n}_$arch.err"; fail=1
+              fi
+            done
+          done
+          [ $fail -eq 0 ] || exit 1
+          echo "all programs build clean on x86_64 and aarch64"
+
+      - name: Build agnos (DCE)
+        # agnos is a supported target (ADR 0003) and had no CI leg until
+        # 1.3.1 (R1-35), though the ADR said it did. An undefined
+        # variable is a hard error there, but an undefined FUNCTION is
+        # only a warning, so stderr is checked for warnings too. smoke
+        # covers the full include chain; vanitone is the core-profile
+        # program that runs on agnos.
+        run: |
+          mkdir -p build
+          fail=0
+          for p in smoke vanitone; do
+            if ! CYRIUS_DCE=1 cyrius build --agnos "programs/$p.cyr" "build/vani_$p-agnos" 2> "build/agnos-$p.err" > /dev/null; then
+              echo "::error::$p (agnos): build failed"; cat "build/agnos-$p.err"; fail=1
+            elif grep -q 'warning' "build/agnos-$p.err"; then
+              echo "::error::$p (agnos): compiler warning"; cat "build/agnos-$p.err"; fail=1
+            fi
+          done
+          [ $fail -eq 0 ] || exit 1
+          echo "agnos builds clean"
+
       - name: Test
         run: cyrius test tests/tcyr/vani.tcyr
+
+      - name: Test (fake kernel)
+        # tests/tcyr/vani_fake_kernel.tcyr redefines _audio_ioctl (and the
+        # two opens) after including vani, so the transfer / recovery /
+        # configure / negotiate / resume / mixer paths run end to end
+        # against a scripted kernel. A separate translation unit, because
+        # the override is program-wide. Added at 1.3.1, when the repair
+        # review found those paths reachable by no test.
+        run: cyrius test tests/tcyr/vani_fake_kernel.tcyr
+
+      - name: Test (aarch64, qemu-user)
+        # The suite's aarch64 run — the only coverage of the aarch64
+        # syscall peers the open path and the FIFO tests go through —
+        # was a local P(-1) step until 1.3.1 (R1-35). cyrius execs
+        # /usr/bin/qemu-aarch64 directly, so the qemu-user package is
+        # what it needs (binfmt registration alone is not).
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+          cyrius test --aarch64 tests/tcyr/vani.tcyr
+          cyrius test --aarch64 tests/tcyr/vani_fake_kernel.tcyr
+
+      - name: Test (x86_64 without an invariant TSC)
+        # vani_observability_enable refuses (-1) on such a CPU, because
+        # sakshi's clock init would exit the calling thread there (R2-04).
+        # The qemu64 CPU model has no invariant TSC; the suite must still
+        # pass under it. qemu-user comes from the step above.
+        run: |
+          mkdir -p build
+          cyrius build tests/tcyr/vani.tcyr build/vani_suite > /dev/null
+          qemu-x86_64 -cpu qemu64 build/vani_suite
+
+      - name: Test (agnos arms, host model)
+        # The Linux suite never compiles src/alsa.cyr's agnos arms; this
+        # runs them on the host over a model of the agnos snd band
+        # (scripts/agnos-model-test.sh, tests/agnos/). Added at 1.3.1.
+        run: |
+          ./scripts/agnos-model-test.sh
+          for f in tests/agnos/*.tcyr tests/agnos/*.cyr; do
+            out=$(cyrius lint "$f" 2>&1)
+            if echo "$out" | grep -qE '^\s*warn '; then echo "$out"; exit 1; fi
+            cyrius fmt "$f" --check || exit 1
+          done
+
+      - name: Program and tooling checks (no hardware)
+        # What CI can verify about the programs and scripts without a
+        # sound card (1.3.1): busy_open reports SKIP with exit 2 when it
+        # cannot open any PCM node (a runner has no /dev/snd) instead of
+        # PASS; no program prints a failure across two streams; and
+        # version-bump.sh refuses before it writes VERSION.
+        run: |
+          set +e
+          ./build/prog_busy_open_x86_64 > /dev/null 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -eq 2 ] || { echo "busy_open exited $rc, expected 2 (SKIP)"; exit 1; }
+          if grep -n 'vani_err_print_name' programs/*.cyr; then
+            echo "programs must print the error name with the rest of the line (vani_err_name)"; exit 1
+          fi
+          d=$(mktemp -d)
+          mkdir -p "$d/scripts"
+          cp scripts/version-bump.sh "$d/scripts/"
+          cp VERSION CHANGELOG.md "$d/"
+          sed -i 's/^## \[Unreleased\]/## [Not-Unreleased]/' "$d/CHANGELOG.md"
+          v0=$(cat "$d/VERSION")
+          if bash "$d/scripts/version-bump.sh" 99.0.0 > /dev/null 2>&1; then
+            echo "version-bump.sh accepted a CHANGELOG without [Unreleased]"; exit 1
+          fi
+          [ "$(cat "$d/VERSION")" = "$v0" ] || { echo "a refused bump wrote VERSION"; exit 1; }
+          echo 99.0.0 > "$d/VERSION"
+          if bash "$d/scripts/version-bump.sh" 99.0.0 > /dev/null 2>&1; then
+            echo "version-bump.sh called a half-applied bump 'nothing to do'"; exit 1
+          fi
+          echo "program and tooling checks pass"
 
       - name: Raw-include the bundle
         # dist/vani.cyr must compile with nothing but its own "# Requires"
@@ -266,15 +384,18 @@ jobs:
           # sys_system in src/ requires explicit sanitization review
           scan "sys_system"   '\bsys_system\s*('
           # Hardcoded system paths vani has no business writing to.
-          # /dev/snd/ and /sys/class/sound/ are read-only walks via
-          # yukti's enumerator — vani itself never opens them O_WRONLY.
+          # (vani does open /dev/snd/pcmC*D*p write-only — that is
+          # playback — and controlC* read-write; /sys/class/sound/ is
+          # yukti's read-only enumerator walk. This comment said vani
+          # never opens /dev/snd/ write-mode through 1.3.0.)
           scan "writes to /etc"  '"/etc/'
           scan "writes to /bin"  '"/bin/'
           scan "writes to /sbin" '"/sbin/'
           # Unbounded stack buffers (>= 64KB — force heap review).
-          # The 608-byte HW_PARAMS struct in src/device.cyr is the
-          # largest legitimate stack alloc; anything an order of
-          # magnitude past that is suspicious.
+          # The 1224-byte snd_ctl_elem_value in src/mixer.cyr is the
+          # largest legitimate stack alloc (then the 608-byte HW_PARAMS
+          # struct); anything an order of magnitude past that is
+          # suspicious.
           awk -F: '
             /var [A-Za-z_][A-Za-z0-9_]*\[[0-9]+\]/ {
               match($0, /\[[0-9]+\]/); s=substr($0,RSTART+1,RLENGTH-2); n=s+0;
@@ -302,5 +423,11 @@ jobs:
         run: |
           VERSION=$(cat VERSION | tr -d '[:space:]')
           echo "VERSION file: $VERSION"
-          grep -q "$VERSION" CHANGELOG.md || { echo "FAIL: version not in CHANGELOG.md"; exit 1; }
+          # The release's own heading, anchored at the start of a line
+          # (1.3.1, R3-02). Through 1.3.0 a bare `grep -q "$VERSION"`
+          # treated each '.' as any character and matched anywhere: 1.5.0
+          # passed on the commit hash `31d5f08`, 2.0.0 on the semver.org
+          # v2.0.0 link. Hence the escaped dots and the `^## [` anchor.
+          VPAT=$(printf '%s' "$VERSION" | sed 's/\./\\./g')
+          grep -qE "^## \[$VPAT\]" CHANGELOG.md || { echo "FAIL: no '## [$VERSION]' heading in CHANGELOG.md"; exit 1; }
           echo "Version consistent (manifest pulls VERSION via \${file:VERSION})"

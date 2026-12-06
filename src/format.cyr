@@ -1,5 +1,5 @@
 # @public — stable API surface
-# format.cyr — sample format helpers + negotiation
+# format.cyr — VaniFormat + frame/byte math (negotiation lives in device.cyr)
 #
 # Re-uses AlsaFormat constants from src/alsa.cyr. Adds the
 # higher-level "what does the source PCM look like" queries that the
@@ -108,13 +108,19 @@ fn vani_ms_to_frames(f, ms): i64 {
 # ================================================================
 # Pick an AlsaFormat for a given (bit_depth, signed). Defaults LE.
 # Callers that need explicit endian should use the AlsaFormat enum
-# directly.
+# directly. `signed` is 1 for signed PCM; any other value means
+# unsigned. Returns -1 when no AlsaFormat matches: an unknown width, or
+# unsigned wider than 8 bits — AlsaFormat names no U16 / U24 / U32 (the
+# kernel has them; vani does not). Through 1.3.0 `signed` was read only
+# at 8 bits, so (16, 0) returned S16_LE, (24, 0) S24_LE and (32, 0)
+# S32_LE, and unsigned PCM was programmed as signed.
 
 fn vani_alsa_for(bit_depth, signed): i64 {
     if (bit_depth == 8) {
         if (signed == 1) { return SND_PCM_FORMAT_S8; }
         return SND_PCM_FORMAT_U8;
     }
+    if (signed != 1) { return 0 - 1; }
     if (bit_depth == 16) { return SND_PCM_FORMAT_S16_LE; }
     if (bit_depth == 24) { return SND_PCM_FORMAT_S24_LE; }
     if (bit_depth == 32) { return SND_PCM_FORMAT_S32_LE; }

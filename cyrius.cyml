@@ -28,7 +28,9 @@ modules = [
     "src/mixer.cyr",
 ]
 
-# Playback-only subset → `cyrius distlib core` → dist/vani-core.cyr.
+# The raw audio_* layer (playback and capture: open / set_params /
+# write / read / drain / close) → `cyrius distlib core` →
+# dist/vani-core.cyr.
 # Single module by construction: src/alsa.cyr has no cross-module
 # references. Rationale and consumers: docs/architecture/overview.md
 [lib.core]

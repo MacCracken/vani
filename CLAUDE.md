@@ -12,7 +12,8 @@ Cyrius ecosystem. The voice of the system.
 
 - **Type**: Cyrius shared library — two distribution profiles:
   full (`dist/vani.cyr`, the complete `vani_*` surface) and core
-  (`dist/vani-core.cyr`, `audio_*` playback path only, a single
+  (`dist/vani-core.cyr`, the raw `audio_*` PCM shim — playback and
+  capture — a single
   module from `src/alsa.cyr`). Sizes and symbol counts are volatile
   — they live in [`docs/development/state.md`](docs/development/state.md),
   not here. (They were inlined as "76 KB / 106" and "29 KB / 22"
@@ -146,6 +147,8 @@ from 0.9.9 while one was committed, and went stale; corrected at 1.2.10.)
 cyrius deps                                            # resolve stdlib + yukti into lib/
 cyrius build programs/smoke.cyr build/vani_smoke       # link-check
 cyrius test tests/tcyr/vani.tcyr                       # CPU assertions
+cyrius test tests/tcyr/vani_fake_kernel.tcyr           # transport / negotiate / mixer vs a scripted kernel
+./scripts/agnos-model-test.sh                          # the agnos arms on the host, over a snd-band model
 cyrius bench tests/bcyr/vani.bcyr                      # CPU benches
 cyrius distlib                                         # → dist/vani.cyr
 cyrius lint <file>                                     # static checks (CI: 0 warnings)
@@ -180,6 +183,11 @@ vani/
 │   └── mixer.cyr             — /dev/snd/controlC{N} — volume/mute scaffold
 ├── tests/
 │   ├── tcyr/vani.tcyr        — CPU-only suite
+│   ├── tcyr/vani_fake_kernel.tcyr — vani against a scripted kernel
+│   │                            (redefines _audio_ioctl; its own CI step)
+│   ├── tcyr/vani_raw_include.tcyr — dist/vani.cyr compiles alone
+│   ├── agnos/                — the agnos arms over a snd-band model
+│   │                            (run by scripts/agnos-model-test.sh)
 │   └── bcyr/vani.bcyr        — CPU benches
 ├── programs/
 │   ├── smoke.cyr             — link-check for the full include chain
@@ -272,7 +280,8 @@ truth — this section is just the working summary:
 - Runs **before every minor bump**, never skipped on a quiet release.
 - Cleanliness gates: `cyrius build programs/smoke.cyr`,
   `cyrius lint`, `cyrius fmt --check`, `cyrius vet` — all clean.
-- Test sweep: `cyrius test tests/tcyr/vani.tcyr` 100 % pass;
+- Test sweep: `cyrius test tests/tcyr/vani.tcyr`, `vani_fake_kernel.tcyr`
+  (both also `--aarch64`) and `./scripts/agnos-model-test.sh` 100 % pass;
   `cyrius distlib` diff-clean.
 - Bench baseline: `cyrius bench tests/bcyr/vani.bcyr` against
   `bench-history.csv`.
@@ -370,8 +379,9 @@ last patch of the current minor (e.g. `0.3.5` before `0.4.0`).
 - Bump allocation via `alloc()` for long-lived data (vec, str
   internals, VaniDevice / VaniFormat handles)
 - Heap allocation via `fl_alloc()` / `fl_free()` (freelist) for
-  individual lifetimes — vani currently uses `alloc` only;
-  freelist is available if a future XRUN-recovery path needs it
+  individual lifetimes — vani's one user is the per-device transfer
+  scratch (grown by powers of two, freed on growth and at `vani_close`,
+  since 1.3.1); everything else is long-lived and uses `alloc`
 - Enum values for constants — don't consume `gvar_toks` slots
   (4,096 initialized globals limit)
 - Heap-allocate large buffers — `var buf[256000]` bloats the
@@ -383,13 +393,26 @@ last patch of the current minor (e.g. `0.3.5` before `0.4.0`).
   entry named `hwp[608]` as the largest from v0.2.0 through 1.1.4,
   which stopped being true at 0.3.0 when the mixer landed;
   corrected by the 1.2.0 documentation audit.)
-- `break` in while loops with `var` declarations is unreliable —
-  use flag + `continue`
-- No negative literals — write `(0 - N)` not `-N`
-- No mixed `&&` / `||` in one expression — nest `if` blocks instead
+- `break` in while loops with `var` declarations — project convention,
+  kept for consistency: use flag + `continue`. (The multi-break
+  miscompile behind it was fixed in cyrius 3.3.9 / 3.4.6; none was seen
+  at any shipped pin.)
+- Negative literals are valid (`-5`), but write `(0 - K)` / `0 - K` for a
+  NAMED constant, never `-K`: cyrius 6.6.x – 6.7.8 (every installed
+  compiler from 6.6.0 on, measured) folded `-K + L` wrongly — fixed in
+  6.7.9 — and the core bundle's floor (6.7.3) lies in that window. vani writes
+  `0 - N` throughout for uniformity.
+- No mixed `&&` / `||` in one expression — project style; nest `if`
+  blocks instead (the compiler now parses the mix with C precedence)
 - `match` is reserved — don't use as a variable name
-- `return;` without value is invalid — always `return 0;`
-- All `var` declarations are function-scoped — no block scoping
+- In an i64 fn write `return 0;` explicitly (a bare `return;` also
+  returns 0 but hides intent); in a `: bool` fn write `return false;` —
+  there both `return 0;` and a bare `return;` are compile errors
+- `var` is block-scoped: a var declared in an if/else/while body ends at
+  its `}`, and a `var` of an outer name inside a block declares a NEW
+  variable, leaving the outer one untouched. Declare above the block and
+  assign inside to use the value after it. (This line said "function-
+  scoped — no block scoping" through 1.3.0; false on the 6.7.x pins.)
 - Max limits per compilation unit: 4,096 variables, 1,024 functions, 4,096 initialized globals
 - Counting rule: only a top-level `var NAME = <non-literal>;` (call / identifier / expression initializer) consumes an initialized-globals slot; a bare integer-literal init (`var x = 42;`) takes the static-init fast path and enum members are const-folded, so neither counts. See the cyrius guide's **Global Initializers** section (`docs/guides/cyrius-guide.md` in the cyrius repo)
 

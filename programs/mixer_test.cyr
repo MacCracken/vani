@@ -1,9 +1,16 @@
 # programs/mixer_test.cyr — read-only mixer probe
 #
-# Opens the control device for a card, enumerates every mixer
-# element via vani_mixer_list_elements, then for each element
-# tries vani_mixer_get_volume / vani_mixer_get_mute and prints
-# the result. **Read-only.** No writes that change audio state.
+# Opens the control device for a card, enumerates every element via
+# vani_mixer_list_elements, describes each one with ELEM_INFO by its
+# listed id, and — for the entries a name call reaches
+# (_vani_mixer_list_addressable: MIXER, device 0, subdevice 0, index 0)
+# — reads it with vani_mixer_get_volume / vani_mixer_get_mute. Entries
+# with index > 0 print as "name,N", other interfaces with their iface
+# number; neither is read by name, because a name call would reach a
+# different element (index 0) or none. FAIL if any element cannot be
+# described. (Through 1.3.0 this queried every entry by name, printed
+# "[info FAIL]" or index 0's data for those entries, and still said
+# PASS.) **Read-only.** No writes that change audio state.
 #
 # Roadmap v0.3.0 #2-#7. Verifies the snd_ctl_elem_id /
 # snd_ctl_elem_info / snd_ctl_elem_value / snd_ctl_elem_list
@@ -47,8 +54,10 @@ fn main() {
 
     var name_buf = alloc(48);
     var info[272];
+    var info_fails = 0;
     var i = 0;
     while (i < n) {
+        var idp = vani_mixer_list_id_at(lh, i);
         vani_mixer_list_name(lh, i, name_buf);
         _puts("    ");
 
@@ -57,16 +66,32 @@ fn main() {
         fmt_int(i);
         _puts(". ");
         sys_write(1, name_buf, strlen(name_buf));
+        var idx = load32(idp + CTL_ELEM_ID_INDEX);
+        if (idx != 0) {
+            _puts(",");
+            fmt_int(idx);
+        }
+        var iface = load32(idp + CTL_ELEM_ID_IFACE);
+        if (iface != SNDRV_CTL_ELEM_IFACE_MIXER) {
+            _puts(" (iface ");
+            fmt_int(iface);
+            _puts(")");
+        }
 
-        # Query info to learn the type.
-        var r = _vani_mixer_elem_info(m, name_buf, &info);
+        # ELEM_INFO by the listed id itself (it carries the numid), so
+        # every entry is described, including ones no name call reaches.
+        memset(&info, 0, CTL_ELEM_INFO_SIZE);
+        memcpy(&info, idp, CTL_ELEM_ID_SIZE);
+        var r = _audio_ioctl(vani_mixer_fd(m), SNDRV_CTL_IOCTL_ELEM_INFO, &info);
         if (r < 0) {
             _puts("  [info FAIL]\n");
+            info_fails = info_fails + 1;
             i = i + 1;
             continue;
         }
         var t     = load32(&info + CTL_ELEM_INFO_TYPE);
         var count = load32(&info + CTL_ELEM_INFO_COUNT);
+        var by_name = _vani_mixer_list_addressable(lh, i);
 
         if (t == SNDRV_CTL_ELEM_TYPE_INTEGER) {
             var min = load64(&info + CTL_ELEM_INFO_INTEGER_MIN);
@@ -78,21 +103,29 @@ fn main() {
             _puts(" count=");
             fmt_int(count);
             _puts("]");
-            var vres_tag, vres = vani_mixer_get_volume(m, name_buf);
-            if (is_ok(vres_tag) == 1) {
-                _puts(" → ");
-                fmt_int(vres);
-                _puts("%");
+            if (by_name) {
+                var vres_tag, vres = vani_mixer_get_volume(m, name_buf);
+                if (is_ok(vres_tag) == 1) {
+                    _puts(" → ");
+                    fmt_int(vres);
+                    _puts("%");
+                }
+            } else {
+                _puts(" (not reachable by name)");
             }
         } else {
             if (t == SNDRV_CTL_ELEM_TYPE_BOOLEAN) {
                 _puts("  [BOOL count=");
                 fmt_int(count);
                 _puts("]");
-                var bres_tag, bres = vani_mixer_get_mute(m, name_buf);
-                if (is_ok(bres_tag) == 1) {
-                    if (bres == 1) { _puts(" → MUTED"); }
-                    if (bres == 0) { _puts(" → on"); }
+                if (by_name) {
+                    var bres_tag, bres = vani_mixer_get_mute(m, name_buf);
+                    if (is_ok(bres_tag) == 1) {
+                        if (bres == 1) { _puts(" → MUTED"); }
+                        if (bres == 0) { _puts(" → on"); }
+                    }
+                } else {
+                    _puts(" (not reachable by name)");
                 }
             } else {
                 _puts("  [type=");
@@ -107,6 +140,12 @@ fn main() {
     }
 
     vani_mixer_close(m);
+    if (info_fails > 0) {
+        _puts("MIXER PROBE FAIL — ");
+        fmt_int(info_fails);
+        _puts(" element(s) could not be described\n");
+        return 1;
+    }
     _puts("MIXER PROBE PASS\n");
     return 0;
 }

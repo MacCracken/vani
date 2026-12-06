@@ -1,22 +1,15 @@
 # programs/play_tone.cyr — write a brief 440 Hz square wave
 #
-# **STATUS (v0.1.0): blocked at prepare.** The simplified
-# `audio_set_params` path stores rate/channels/bit_depth on the
-# handle but does not call `SNDRV_PCM_IOCTL_HW_PARAMS`, so the
-# kernel state machine never leaves OPEN. `vani_prepare` requires
-# SETUP, so this program will fail at the prepare step until
-# v0.2.0 lands the full 608-byte HW_PARAMS struct packing.
+# Opens the PCM, configures 48 kHz stereo S16_LE (real HW_PARAMS),
+# prepares, writes ~200 ms of 440 Hz square wave through vani_play,
+# drains and closes. PASS needs every frame written in one call, no
+# XRUN recovered, and a clean drain: a short write is how the kernel
+# reports an underrun or a signal inside a single blocking WRITEI.
+# (This header described the v0.1.0 "blocked at prepare" state
+# through 1.3.0.)
 #
-# Kept in the tree as a v0.2.0 acceptance fixture — once HW_PARAMS
-# is real, this program plays a tone end-to-end with no further
-# code changes.
-#
-# Generates ~200 ms of 440 Hz square wave at 48 kHz stereo S16_LE
-# and writes it through vani_play.
-#
-# **Audible (when v0.2.0 unblocks it).** Emits sound at amplitude
-# ±4000 (~-18 dBFS). Check headphone / speaker volume before
-# running.
+# **Audible.** Emits sound at amplitude ±4000 (~-18 dBFS). Check
+# headphone / speaker volume before running.
 #
 # Defaults to card 1 device 0 — edit the constants for your box.
 
@@ -66,7 +59,10 @@ fn _build_square_wave(frames) {
 fn main() {
     alloc_init();
     _puts("vani tone — 440 Hz square, 200 ms, card ");
-    sys_write(1, "1 device 0\n", 11);
+    fmt_int(TONE_CARD);
+    _puts(" device ");
+    fmt_int(TONE_DEVICE);
+    _puts("\n");
 
     var res_tag, res = vani_open_playback(TONE_CARD, TONE_DEVICE);
     if (is_ok(res_tag) == 0) {
@@ -93,22 +89,40 @@ fn main() {
     var frames = (TONE_RATE * TONE_DURATION_MS) / 1000;
     var buf = _build_square_wave(frames);
     _puts("generated ");
-    var fb[16];
-    # quick stderr-style report not strictly needed — just play.
+    fmt_int(frames);
+    _puts(" frames\n");
 
     var play_res_tag, play_res = vani_play(d, buf, frames);
     if (is_ok(play_res_tag) == 0) {
         _puts("play: FAIL — ");
-        vani_err_print_name(vani_err_code(play_res));
+        _puts(vani_err_name(vani_err_code(play_res)));
         _puts("\n");
         vani_close(d);
         return 1;
     }
-    _puts("wrote frames; xrun_count=");
-    sys_write(1, "?\n", 2);
+    var written = play_res;
+    _puts("wrote ");
+    fmt_int(written);
+    _puts(" of ");
+    fmt_int(frames);
+    _puts(" frames; xrun_count=");
+    fmt_int(vani_xrun_count(d));
+    _puts("\n");
 
-    vani_drain(d);
+    var dr_tag, dr = vani_drain(d);
     vani_close(d);
+    if (written != frames) {
+        _puts("TONE FAIL — short write (underran or interrupted mid-transfer)\n");
+        return 1;
+    }
+    if (vani_xrun_count(d) != 0) {
+        _puts("TONE FAIL — an XRUN was recovered\n");
+        return 1;
+    }
+    if (is_ok(dr_tag) == 0) {
+        _puts("TONE FAIL — drain\n");
+        return 1;
+    }
     _puts("TONE PASS\n");
     return 0;
 }

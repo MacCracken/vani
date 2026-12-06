@@ -1,0 +1,905 @@
+# tests/tcyr/vani_fake_kernel.tcyr — vani against a scripted fake kernel
+#
+# The CPU suite (vani.tcyr) reaches the ioctl sites only through fd -1
+# handles, where every ioctl fails before anything interesting happens.
+# This file redefines `_audio_ioctl`, `_audio_open_pcm` and `_vani_ctl_open`
+# AFTER including vani — cyrius resolves a duplicated fn to its last
+# definition program-wide (the compiler says so: "duplicate fn … last
+# definition wins") — so the real transfer, recovery, configure, negotiate,
+# resume and mixer paths run end to end against a model of the kernel's
+# answers. Nothing in src/ or either bundle changes: the override exists
+# only in this translation unit, which is why it is a separate file with
+# its own CI step. (ADR 0004 declined a mockable ioctl INDIRECTION in the
+# library; this is not one. See its 1.3.1 addendum.)
+#
+# Added at 1.3.1, when the repair review mutation-tested the sweep's
+# fixes and found these paths reachable by no test.
+
+include "src/lib.cyr"
+include "lib/assert.cyr"
+
+# ================================================================
+# The fake PCM
+# ================================================================
+
+var _fk_state = 3;            # SND_PCM_STATE_* the next STATUS reports
+var _fk_status_err = 0;       # nonzero: STATUS answers this errno
+var _fk_scount = 0;           # STATUS calls
+var _fk_pcount = 0;           # PREPARE calls
+var _fk_rescount = 0;         # RESUME calls
+var _fk_resume_err = 0;       # RESUME's answer (0 = resumed)
+var _fk_wcount = 0;           # WRITEI calls
+var _fk_rcount = 0;           # READI calls
+var _fk_script = 0;           # i64[] of transfer results, consumed in order
+var _fk_script_st = 0;        # i64[] state after each (-1 = unchanged)
+var _fk_script_len = 0;
+var _fk_script_pos = 0;
+var _fk_last_buf = 0;         # buf / frames of the last transfer
+var _fk_last_frames = 0;
+var _fk_bpf = 4;              # bytes per frame the fake copies
+var _fk_copy = 1;             # 0: move no bytes (for huge counts)
+var _fk_log = 0;              # bytes WRITEI took, in order
+var _fk_log_len = 0;
+var _fk_fill = 0;             # READI pattern counter
+var _fk_read_extra = 0;       # READI reports this many frames more than asked
+
+var _fk_hwp_err = 0;          # nonzero: HW_PARAMS answers this errno
+var _fk_hwp_state_after = 0 - 1;  # state a failed HW_PARAMS leaves (-1 = unchanged)
+var _fk_hwp_calls = 0;
+var _fk_last_period = 0;      # PERIOD_SIZE / BUFFER_SIZE min of the last HW_PARAMS
+var _fk_last_buffer = 0;
+var _fk_sw_calls = 0;
+var _fk_sw_start = 0;
+var _fk_sw_stop = 0;
+var _fk_sw_avail = 0;
+
+# HW_REFINE model: an access mask, a format mask, a channel range with a
+# step rule, and a rate LIST (refined to its hull, as snd_interval_list).
+var _fk_dev_access = 8;       # bit 3 = RW_INTERLEAVED
+var _fk_dev_fmts = 1028;      # bit 2 S16_LE | bit 10 S32_LE
+var _fk_cmin = 1;
+var _fk_cmax = 8;
+var _fk_cstep = 1;
+var _fk_rates = 0;            # i64[] of listed rates (ascending)
+var _fk_nrates = 0;
+var _fk_refine_calls = 0;
+var _fk_refine_fail_at = 0;   # 1-based refine number that fails (0 = none)
+var _fk_refine_fail_errno = 0;
+var _fk_last_refine_fmtw = 0; # FORMAT mask word 0 of the last request
+
+var _fk_open_errno = 0;       # nonzero: the PCM / control open answers this
+var _fk_last_open_fd = 0 - 1; # the real /dev/null fd the last open handed out
+
+fn _fk_reset(): i64 {
+    _fk_state = 3;
+    _fk_status_err = 0;
+    _fk_scount = 0;
+    _fk_pcount = 0;
+    _fk_rescount = 0;
+    _fk_resume_err = 0;
+    _fk_wcount = 0;
+    _fk_rcount = 0;
+    _fk_script_len = 0;
+    _fk_script_pos = 0;
+    _fk_last_buf = 0;
+    _fk_last_frames = 0;
+    _fk_bpf = 4;
+    _fk_copy = 1;
+    _fk_log_len = 0;
+    _fk_fill = 0;
+    _fk_read_extra = 0;
+    _fk_hwp_err = 0;
+    _fk_hwp_state_after = 0 - 1;
+    _fk_hwp_calls = 0;
+    _fk_last_period = 0;
+    _fk_last_buffer = 0;
+    _fk_sw_calls = 0;
+    _fk_dev_access = 8;
+    _fk_dev_fmts = 1028;
+    _fk_cmin = 1;
+    _fk_cmax = 8;
+    _fk_cstep = 1;
+    _fk_nrates = 0;
+    _fk_refine_calls = 0;
+    _fk_refine_fail_at = 0;
+    _fk_refine_fail_errno = 0;
+    _fk_open_errno = 0;
+    return 0;
+}
+
+# Script the next transfers: results[i] with state[i] after it (-1 keeps).
+fn _fk_script_set(n, r0, s0, r1, s1, r2, s2): i64 {
+    store64(_fk_script, r0);
+    store64(_fk_script + 8, r1);
+    store64(_fk_script + 16, r2);
+    store64(_fk_script_st, s0);
+    store64(_fk_script_st + 8, s1);
+    store64(_fk_script_st + 16, s2);
+    _fk_script_len = n;
+    _fk_script_pos = 0;
+    return 0;
+}
+
+fn _fk_xfer(argp, is_write): i64 {
+    var buf = load64(argp + 8);
+    var frames = load64(argp + 16);
+    _fk_last_buf = buf;
+    _fk_last_frames = frames;
+    var r = frames;
+    if (is_write == 0) { r = frames + _fk_read_extra; }
+    if (_fk_script_pos < _fk_script_len) {
+        r = load64(_fk_script + _fk_script_pos * 8);
+        var ns = load64(_fk_script_st + _fk_script_pos * 8);
+        if (ns >= 0) { _fk_state = ns; }
+        _fk_script_pos = _fk_script_pos + 1;
+    }
+    if (r < 0) { return r; }
+    if (_fk_copy == 1) {
+        var moved = r;
+        if (moved > frames) { moved = frames; }
+        var nb = moved * _fk_bpf;
+        if (is_write == 1) {
+            memcpy(_fk_log + _fk_log_len, buf, nb);
+            _fk_log_len = _fk_log_len + nb;
+        } else {
+            var i = 0;
+            while (i < nb) {
+                store8(buf + i, (_fk_fill + i) & 255);
+                i = i + 1;
+            }
+            _fk_fill = _fk_fill + nb;
+        }
+    }
+    store64(argp, r);
+    return 0;
+}
+
+fn _fk_ilo(hwp, slot): i64 { return load32(hwp + _hwp_interval_off(slot)); }
+fn _fk_ihi(hwp, slot): i64 { return load32(hwp + _hwp_interval_off(slot) + 4); }
+fn _fk_iset(hwp, slot, lo, hi): i64 {
+    var off = _hwp_interval_off(slot);
+    store32(hwp + off, lo);
+    store32(hwp + off + 4, hi);
+    store32(hwp + off + 8, SND_INTERVAL_INTEGER);
+    return 0;
+}
+
+fn _fk_refine(hwp): i64 {
+    _fk_refine_calls = _fk_refine_calls + 1;
+    if (_fk_refine_calls == _fk_refine_fail_at) { return _fk_refine_fail_errno; }
+    var am = hwp + _hwp_mask_off(0);
+    var fm = hwp + _hwp_mask_off(1);
+    _fk_last_refine_fmtw = load32(fm);
+    store32(am, load32(am) & _fk_dev_access);
+    store32(am + 4, 0);
+    if (load32(am) == 0) { return 0 - 22; }
+    store32(fm, load32(fm) & _fk_dev_fmts);
+    store32(fm + 4, 0);
+    if (load32(fm) == 0) { return 0 - 22; }
+    var cs = SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+    var rs = SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+    var clo = _fk_ilo(hwp, cs);
+    var chi = _fk_ihi(hwp, cs);
+    if (clo < _fk_cmin) { clo = _fk_cmin; }
+    if (chi > _fk_cmax) { chi = _fk_cmax; }
+    var rem = clo % _fk_cstep;
+    if (rem != 0) { clo = clo + (_fk_cstep - rem); }
+    chi = chi - (chi % _fk_cstep);
+    if (clo > chi) { return 0 - 22; }
+    _fk_iset(hwp, cs, clo, chi);
+    if (_fk_nrates > 0) {
+        var rlo = _fk_ilo(hwp, rs);
+        var rhi = _fk_ihi(hwp, rs);
+        var nlo = 0 - 1;
+        var nhi = 0 - 1;
+        var k = 0;
+        while (k < _fk_nrates) {
+            var rt = load64(_fk_rates + k * 8);
+            if (rt >= rlo) {
+                if (rt <= rhi) {
+                    if (nlo < 0) { nlo = rt; }
+                    nhi = rt;
+                }
+            }
+            k = k + 1;
+        }
+        if (nlo < 0) { return 0 - 22; }
+        _fk_iset(hwp, rs, nlo, nhi);
+    }
+    return 0;
+}
+
+# ================================================================
+# The fake control node
+# ================================================================
+
+var _fk_ctl_type = 2;         # SNDRV_CTL_ELEM_TYPE_INTEGER
+var _fk_ctl_count = 2;
+var _fk_ctl_min = 0;
+var _fk_ctl_max = 87;
+var _fk_ctl_step = 0;
+var _fk_ctl_value = 0;
+var _fk_ctl_writes = 0;
+var _fk_ctl_rejects = 0;
+var _fk_ctl_fail_req = 0;     # this request fails with _fk_ctl_fail_errno
+var _fk_ctl_fail_errno = 0;
+var _fk_list_calls = 0;
+var _fk_list_fail_call = 0;   # 1 = the count pass fails, 2 = the fill pass
+
+# The kernel's step test: (u64)v % step, 2^64 mod step by doubling.
+fn _fk_step_ok(v, step): i64 {
+    if (step <= 1) { return 1; }
+    if (v >= 0) {
+        if ((v % step) == 0) { return 1; }
+        return 0;
+    }
+    var w = 1;
+    var i = 0;
+    while (i < 64) {
+        w = (w * 2) % step;
+        i = i + 1;
+    }
+    var r = v % step;
+    if (r < 0) { r = r + step; }
+    if (((w + r) % step) == 0) { return 1; }
+    return 0;
+}
+
+fn _fk_ctl(request, argp): i64 {
+    if (request == _fk_ctl_fail_req) { return _fk_ctl_fail_errno; }
+    if (request == SNDRV_CTL_IOCTL_ELEM_INFO) {
+        store32(argp + CTL_ELEM_INFO_TYPE, _fk_ctl_type);
+        store32(argp + CTL_ELEM_INFO_COUNT, _fk_ctl_count);
+        store64(argp + CTL_ELEM_INFO_INTEGER_MIN, _fk_ctl_min);
+        store64(argp + CTL_ELEM_INFO_INTEGER_MAX, _fk_ctl_max);
+        store64(argp + CTL_ELEM_INFO_INTEGER_STEP, _fk_ctl_step);
+        return 0;
+    }
+    if (request == SNDRV_CTL_IOCTL_ELEM_READ) {
+        store64(argp + CTL_ELEM_VALUE_INT_BASE, _fk_ctl_value);
+        return 0;
+    }
+    if (request == SNDRV_CTL_IOCTL_ELEM_WRITE) {
+        var v = load64(argp + CTL_ELEM_VALUE_INT_BASE);
+        if (_fk_ctl_type == SNDRV_CTL_ELEM_TYPE_INTEGER) {
+            if (v < _fk_ctl_min) { _fk_ctl_rejects = _fk_ctl_rejects + 1; return 0 - 22; }
+            if (v > _fk_ctl_max) { _fk_ctl_rejects = _fk_ctl_rejects + 1; return 0 - 22; }
+            if (_fk_step_ok(v, _fk_ctl_step) == 0) {
+                _fk_ctl_rejects = _fk_ctl_rejects + 1;
+                return 0 - 22;
+            }
+        }
+        _fk_ctl_value = v;
+        _fk_ctl_writes = _fk_ctl_writes + 1;
+        return 0;
+    }
+    if (request == SNDRV_CTL_IOCTL_ELEM_LIST) {
+        _fk_list_calls = _fk_list_calls + 1;
+        if (_fk_list_calls == _fk_list_fail_call) { return _fk_ctl_fail_errno; }
+        var space = load32(argp + CTL_ELEM_LIST_SPACE);
+        store32(argp + CTL_ELEM_LIST_COUNT, 3);
+        var used = space;
+        if (used > 3) { used = 3; }
+        store32(argp + CTL_ELEM_LIST_USED, used);
+        return 0;
+    }
+    return 0 - 25;
+}
+
+fn _fk_ctl_reset(): i64 {
+    _fk_ctl_type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+    _fk_ctl_count = 2;
+    _fk_ctl_min = 0;
+    _fk_ctl_max = 87;
+    _fk_ctl_step = 0;
+    _fk_ctl_value = 0;
+    _fk_ctl_writes = 0;
+    _fk_ctl_rejects = 0;
+    _fk_ctl_fail_req = 0;
+    _fk_ctl_fail_errno = 0;
+    _fk_list_calls = 0;
+    _fk_list_fail_call = 0;
+    return 0;
+}
+
+# ================================================================
+# The overrides (last definition wins)
+# ================================================================
+
+fn _audio_ioctl(fd, request, argp): i64 {
+    if (request == SNDRV_PCM_IOCTL_STATUS) {
+        _fk_scount = _fk_scount + 1;
+        if (_fk_status_err != 0) { return _fk_status_err; }
+        store32(argp + PCM_STATUS_STATE, _fk_state);
+        return 0;
+    }
+    if (request == SNDRV_PCM_IOCTL_PREPARE) {
+        _fk_pcount = _fk_pcount + 1;
+        _fk_state = SND_PCM_STATE_PREPARED;
+        return 0;
+    }
+    if (request == SNDRV_PCM_IOCTL_RESUME) {
+        _fk_rescount = _fk_rescount + 1;
+        if (_fk_resume_err == 0) { _fk_state = SND_PCM_STATE_RUNNING; }
+        return _fk_resume_err;
+    }
+    if (request == SNDRV_PCM_IOCTL_START) {
+        _fk_state = SND_PCM_STATE_RUNNING;
+        return 0;
+    }
+    if (request == SNDRV_PCM_IOCTL_DROP) {
+        _fk_state = SND_PCM_STATE_SETUP;
+        return 0;
+    }
+    if (request == SNDRV_PCM_IOCTL_DRAIN) {
+        _fk_state = SND_PCM_STATE_SETUP;
+        return 0;
+    }
+    if (request == SNDRV_PCM_IOCTL_WRITEI_FRAMES) {
+        _fk_wcount = _fk_wcount + 1;
+        return _fk_xfer(argp, 1);
+    }
+    if (request == SNDRV_PCM_IOCTL_READI_FRAMES) {
+        _fk_rcount = _fk_rcount + 1;
+        return _fk_xfer(argp, 0);
+    }
+    if (request == SNDRV_PCM_IOCTL_HW_PARAMS) {
+        _fk_hwp_calls = _fk_hwp_calls + 1;
+        var ps = SNDRV_PCM_HW_PARAM_PERIOD_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+        var bs = SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+        _fk_last_period = _fk_ilo(argp, ps);
+        _fk_last_buffer = _fk_ilo(argp, bs);
+        if (_fk_hwp_err != 0) {
+            if (_fk_hwp_state_after >= 0) { _fk_state = _fk_hwp_state_after; }
+            return _fk_hwp_err;
+        }
+        _fk_state = SND_PCM_STATE_SETUP;
+        return 0;
+    }
+    if (request == SNDRV_PCM_IOCTL_SW_PARAMS) {
+        _fk_sw_calls = _fk_sw_calls + 1;
+        _fk_sw_start = load64(argp + SWP_START_THRESHOLD);
+        _fk_sw_stop = load64(argp + SWP_STOP_THRESHOLD);
+        _fk_sw_avail = load64(argp + SWP_AVAIL_MIN);
+        return 0;
+    }
+    if (request == SNDRV_PCM_IOCTL_HW_REFINE) { return _fk_refine(argp); }
+    return _fk_ctl(request, argp);
+}
+
+# The opens hand out a real /dev/null descriptor, so close works for
+# real; every ioctl on it goes to the fake above.
+fn _audio_open_pcm(path, acc_mode): i64 {
+    if (_fk_open_errno != 0) { return _fk_open_errno; }
+    _fk_last_open_fd = sys_open("/dev/null", 1, 0);
+    return _fk_last_open_fd;
+}
+
+fn _vani_ctl_open(path): i64 {
+    if (_fk_open_errno != 0) { return _fk_open_errno; }
+    _fk_last_open_fd = sys_open("/dev/null", 1, 0);
+    return _fk_last_open_fd;
+}
+
+fn _fk_memeq(a, b, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load8(a + i) != load8(b + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn _fk_fd_open(fd): i64 {
+    if (syscall(SYS_FCNTL, fd, AUDIO_F_GETFL, 0) < 0) { return 0; }
+    return 1;
+}
+
+fn _fk_dev(dir): i64 {
+    var t = 0;
+    var d = 0;
+    if (dir == VANI_CAPTURE) {
+        var tc, dc = vani_open_capture(0, 0);
+        t = tc;
+        d = dc;
+    } else {
+        var tp, dp = vani_open_playback(0, 0);
+        t = tp;
+        d = dp;
+    }
+    if (is_ok(t) == 0) { return 0; }
+    return d;
+}
+
+# A device configured for the default format (raw cache and VaniFormat
+# agree), in state PREPARED.
+fn _fk_ready(dir): i64 {
+    var d = _fk_dev(dir);
+    var t, r = vani_configure(d, vani_format_default());
+    _fk_state = SND_PCM_STATE_PREPARED;
+    return d;
+}
+
+# ================================================================
+# Transport: the classify-then-act residue (ADR 0004)
+# ================================================================
+
+fn test_fk_reissue_once() {
+    _fk_reset();
+    var d = _fk_ready(VANI_PLAYBACK);
+    var buf = alloc(64);
+    _fk_script_set(2, 0 - 4, SND_PCM_STATE_RUNNING, 8, 0 - 1, 0, 0 - 1);
+    var t1, v1 = vani_play(d, buf, 8);
+    assert_eq(is_ok(t1), 1, "EINTR then success: Ok");
+    assert_eq(v1, 8, "with the reissue's count");
+    assert_eq(_fk_wcount, 2, "exactly one reissue");
+    assert_eq(_fk_pcount, 0, "and no PREPARE");
+    _fk_wcount = 0;
+    _fk_script_set(2, 0 - 4, SND_PCM_STATE_RUNNING, 0 - 4, SND_PCM_STATE_RUNNING, 0, 0 - 1);
+    var t2, e2 = vani_play(d, buf, 8);
+    assert_eq(vani_err_code(e2), VANI_ERR_WRITE, "two EINTRs: WRITE");
+    assert_eq(_fk_wcount, 2, "after exactly one reissue");
+    _fk_wcount = 0;
+    _fk_pcount = 0;
+    var x0 = vani_xrun_count(d);
+    _fk_script_set(3, 0 - 4, SND_PCM_STATE_RUNNING, 0 - 32, SND_PCM_STATE_XRUN, 8, 0 - 1);
+    var t3, v3 = vani_play(d, buf, 8);
+    assert_eq(is_ok(t3), 1, "EINTR then XRUN: re-prepared and Ok");
+    assert_eq(_fk_wcount, 3, "three writes");
+    assert_eq(_fk_pcount, 1, "one PREPARE");
+    assert_eq(vani_xrun_count(d) - x0, 1, "one xrun counted");
+    var dc = _fk_ready(VANI_CAPTURE);
+    _fk_rcount = 0;
+    _fk_script_set(2, 0 - 4, SND_PCM_STATE_RUNNING, 8, 0 - 1, 0, 0 - 1);
+    var t4, v4 = vani_record(dc, buf, 8);
+    assert_eq(v4, 8, "capture: EINTR then success");
+    assert_eq(_fk_rcount, 2, "capture: exactly one reissue");
+    return 0;
+}
+
+fn test_fk_unplug_reads_disconnected() {
+    _fk_reset();
+    var d = _fk_ready(VANI_PLAYBACK);
+    var h = vani_audio_handle(d);
+    var buf = alloc(64);
+    _fk_status_err = 0 - 19;
+    _fk_script_set(1, 0 - 77, 0 - 1, 0, 0 - 1, 0, 0 - 1);
+    var t1, e1 = vani_play(d, buf, 8);
+    assert_eq(vani_err_code(e1), VANI_ERR_DISCONNECTED, "EBADFD + STATUS ENODEV: DISCONNECTED");
+    assert_eq(_audio_status_state(h), 0 - 19, "the raw STATUS read keeps its errno");
+    assert_eq(audio_get_state(h), 0 - 1, "audio_get_state folds it to -1");
+    assert_eq(vani_state_typed(d), VANI_STATE_DISCONNECTED, "vani_state_typed: DISCONNECTED");
+    var ts, vs = vani_state(d);
+    assert_eq(vs, SND_PCM_STATE_DISCONNECTED, "vani_state: Ok(8)");
+    _fk_status_err = 0 - 77;
+    var dc = _fk_dev(VANI_CAPTURE);
+    var tc, cf = vani_configure(dc, vani_format_default());
+    _fk_script_set(1, 0 - 77, 0 - 1, 0, 0 - 1, 0, 0 - 1);
+    var t2, e2 = vani_record(dc, buf, 8);
+    assert_eq(vani_err_code(e2), VANI_ERR_DISCONNECTED, "STATUS EBADFD: DISCONNECTED (capture)");
+    _fk_status_err = 0 - 9;
+    assert_eq(vani_state_typed(d), VANI_STATE_UNKNOWN, "any other STATUS failure: UNKNOWN");
+    return 0;
+}
+
+fn test_fk_overcap_is_short() {
+    _fk_reset();
+    var d = _fk_ready(VANI_PLAYBACK);
+    var buf = alloc(64);
+    _fk_copy = 0;
+    var t1, v1 = vani_play(d, buf, AUDIO_FRAMES_MAX + 5);
+    assert_eq(is_ok(t1), 1, "over-cap play: Ok");
+    assert_eq(_fk_last_frames, AUDIO_FRAMES_MAX, "the kernel was asked for the cap");
+    var dc = _fk_ready(VANI_CAPTURE);
+    var t2, v2 = vani_record(dc, buf, AUDIO_FRAMES_MAX + 5);
+    assert_eq(is_ok(t2), 1, "over-cap record: Ok");
+    assert_eq(_fk_last_frames, AUDIO_FRAMES_MAX, "and asked for the cap");
+    var t3, v3 = vani_record(dc, buf, 0 - 1);
+    assert_eq(is_ok(t3), 1, "a negative record count is the Ok(0) no-op");
+    assert_eq(v3, 0, "Ok(0)");
+    return 0;
+}
+
+# H-2 / H-5 and the in-place runs, at the wrappers.
+fn test_fk_ring_wrappers() {
+    _fk_reset();
+    var d = _fk_ready(VANI_PLAYBACK);
+    var rb = vani_ring_new(64);
+    var src = alloc(64);
+    var i = 0;
+    while (i < 64) {
+        store8(src + i, i + 1);
+        i = i + 1;
+    }
+    vani_ring_write(rb, src, 40);
+    _fk_script_set(1, 6, 0 - 1, 0, 0 - 1, 0, 0 - 1);
+    var t1, v1 = vani_play_from_ring(d, rb);
+    assert_eq(v1, 6, "a short write of 6 frames");
+    assert_eq(vani_ring_used(rb), 16, "consumes exactly 6 * 4 bytes (H-2)");
+    assert_eq(_fk_last_buf, vani_ring_buf(rb), "a contiguous run went in place");
+    assert_eq(load64(d + 48), 0, "with no scratch");
+    vani_ring_read(rb, alloc(16), 16);
+    vani_ring_write(rb, src, 40);       # rpos 40, wpos 80: 24 at the end + 16 at the start
+    _fk_log_len = 0;
+    var t2, v2 = vani_play_from_ring(d, rb);
+    assert_eq(v2, 10, "the wrapping run is written whole");
+    assert(_fk_last_buf != vani_ring_buf(rb) + 40, "through the scratch");
+    assert_eq(_fk_memeq(_fk_log, src, 40), 1, "in order");
+    var dc = _fk_ready(VANI_CAPTURE);
+    var rc = vani_ring_new(64);
+    var t3, v3 = vani_record_to_ring(dc, rc, 8);
+    assert_eq(v3, 8, "capture in place: 8 frames");
+    assert_eq(_fk_last_buf, vani_ring_buf(rc), "READI wrote into the ring");
+    assert_eq(load64(dc + 48), 0, "with no scratch");
+    assert_eq(load8(vani_ring_buf(rc) + 31), 31, "and the bytes are committed");
+    vani_ring_read(rc, alloc(32), 32);
+    vani_ring_write(rc, src, 8);        # rpos 32, wpos 40: free runs 24 to the end, 8 at the start
+    var t4, v4 = vani_record_to_ring(dc, rc, 8);
+    assert_eq(v4, 8, "a free run that wraps still reads 8 frames");
+    assert(load64(dc + 48) != 0, "through the scratch");
+    assert_eq(vani_ring_used(rc), 40, "and pushes all 32 bytes");
+    _fk_read_extra = 100;
+    var rx = vani_ring_new(256);
+    var t5, v5 = vani_record_to_ring(dc, rx, 4);
+    assert_eq(v5, 4, "a bogus kernel count is clamped (H-5)");
+    assert_eq(vani_ring_used(rx), 16, "to what was asked");
+    return 0;
+}
+
+# ================================================================
+# Configure and the presets, observed
+# ================================================================
+
+fn test_fk_presets_observed() {
+    _fk_reset();
+    var d = _fk_dev(VANI_PLAYBACK);
+    var t1, r1 = vani_configure_low_latency(d, vani_format_default());
+    assert_eq(is_ok(t1), 1, "low-latency configures");
+    assert_eq(_fk_last_period, 480, "low-latency period 480 (10 ms)");
+    assert_eq(_fk_last_buffer, 1920, "x4 buffer");
+    assert_eq(_fk_sw_start, 1, "start threshold 1");
+    assert_eq(_fk_sw_stop, 1920, "stop threshold = buffer");
+    assert_eq(_fk_sw_avail, 480, "avail_min = period");
+    var t2, r2 = vani_configure_casual(d, vani_format_cd());
+    assert_eq(_fk_last_period, 736, "casual CD period 736 (720 is not 128-B aligned)");
+    assert_eq(_fk_last_buffer, 2944, "x4 buffer");
+    assert_eq(_fk_sw_start, 1472, "playback start: 2 periods");
+    var mono = vani_format_new(48000, 1, 16, SND_PCM_FORMAT_S16_LE);
+    var t3, r3 = vani_configure_low_latency(d, mono);
+    assert_eq(_fk_last_period, 512, "mono low-latency period 512");
+    var dc = _fk_dev(VANI_CAPTURE);
+    var t4, r4 = vani_configure_casual(dc, vani_format_default());
+    assert_eq(_fk_last_period, 768, "capture casual period 768");
+    assert_eq(_fk_sw_start, 1, "capture start threshold 1 (R1-03)");
+    return 0;
+}
+
+fn test_fk_failed_configure_cache() {
+    _fk_reset();
+    var d = _fk_dev(VANI_PLAYBACK);
+    var h = vani_audio_handle(d);
+    var fmt = vani_format_default();
+    var t0, r0 = vani_configure_buffered(d, fmt, 0, 0);
+    assert_eq(audio_rate(h), 48000, "configured");
+    _fk_hwp_err = 0 - 22;
+    _fk_hwp_state_after = SND_PCM_STATE_OPEN;
+    _fk_state = SND_PCM_STATE_OPEN;
+    var t1, e1 = vani_configure_buffered(d, fmt, 480, 1920);
+    assert_eq(vani_err_code(e1), VANI_ERR_HW_PARAMS, "a refused HW_PARAMS");
+    assert_eq(audio_rate(h), 0, "the kernel dropped it: raw cache cleared");
+    assert_eq(vani_format_get(d), 0, "and the VaniFormat");
+    _fk_hwp_err = 0;
+    var t2, r2 = vani_configure_buffered(d, fmt, 0, 0);
+    _fk_hwp_err = 0 - 77;
+    _fk_hwp_state_after = SND_PCM_STATE_RUNNING;
+    _fk_state = SND_PCM_STATE_RUNNING;
+    var t3, e3 = vani_configure_buffered(d, fmt, 480, 1920);
+    assert_eq(vani_err_code(e3), VANI_ERR_HW_PARAMS, "a state-check refusal");
+    assert_eq(audio_rate(h), 48000, "keeps the raw cache");
+    assert_eq(vani_format_get(d), fmt, "and the VaniFormat");
+    return 0;
+}
+
+fn test_fk_resume_decisions() {
+    _fk_reset();
+    var d = _fk_ready(VANI_PLAYBACK);
+    _fk_resume_err = 0 - 77;
+    _fk_state = SND_PCM_STATE_RUNNING;
+    var t1, r1 = vani_resume(d);
+    assert_eq(is_ok(t1), 1, "RESUME on a running stream: Ok");
+    assert_eq(_fk_pcount, 0, "with no PREPARE");
+    _fk_resume_err = 0 - 38;
+    _fk_state = SND_PCM_STATE_SUSPENDED;
+    var t2, r2 = vani_resume(d);
+    assert_eq(is_ok(t2), 1, "SUSPENDED without RESUME support: Ok");
+    assert_eq(_fk_pcount, 1, "through one PREPARE");
+    _fk_resume_err = 0 - 77;
+    _fk_status_err = 0 - 19;
+    var t3, e3 = vani_resume(d);
+    assert_eq(vani_err_code(e3), VANI_ERR_DISCONNECTED, "an unplugged device: DISCONNECTED");
+    return 0;
+}
+
+# ================================================================
+# Format queries and negotiate, against the HW_REFINE model
+# ================================================================
+
+fn _fk_hda_rates(): i64 {
+    store64(_fk_rates, 44100);
+    store64(_fk_rates + 8, 48000);
+    store64(_fk_rates + 16, 96000);
+    store64(_fk_rates + 24, 192000);
+    _fk_nrates = 4;
+    return 0;
+}
+
+fn test_fk_is_supported_asks_exact_format() {
+    _fk_reset();
+    var d = _fk_dev(VANI_PLAYBACK);
+    var h = vani_audio_handle(d);
+    var be = vani_format_new(48000, 2, 16, SND_PCM_FORMAT_S16_BE);
+    var f: bool = vani_format_is_supported(d, be);
+    assert(!f, "S16_BE on an S16_LE + S32_LE device: unsupported");
+    assert_eq(_fk_last_refine_fmtw, 8, "the refine asked about S16_BE (bit 3), not S16_LE");
+    var fl = vani_format_new(48000, 2, 32, SND_PCM_FORMAT_FLOAT_LE);
+    var g: bool = vani_format_is_supported(d, fl);
+    assert(!g, "FLOAT_LE: unsupported");
+    assert_eq(_fk_last_refine_fmtw, 16384, "asked about FLOAT_LE (bit 14), not S32_LE");
+    var ok: bool = vani_format_is_supported(d, vani_format_default());
+    assert(ok, "S16_LE: supported");
+    assert_eq(audio_can_set_params(h, 48000, 2, 16), 1, "can_set: 1");
+    assert_eq(_audio_can_set_params_fmt(h, 48000, 2, SND_PCM_FORMAT_S16_BE), 0, "-EINVAL → 0");
+    _fk_refine_fail_at = _fk_refine_calls + 1;
+    _fk_refine_fail_errno = 0 - 77;
+    assert_eq(audio_can_set_params(h, 48000, 2, 16), 0 - 77, "any other refine failure: its errno");
+    return 0;
+}
+
+fn test_fk_negotiate_walk() {
+    _fk_reset();
+    _fk_hda_rates();
+    _fk_cmin = 2;
+    _fk_cstep = 2;
+    var d = _fk_dev(VANI_PLAYBACK);
+    var t0, f0 = vani_format_negotiate(d, vani_format_default());
+    assert_eq(is_ok(t0), 1, "48000/2/S16: Ok");
+    assert_eq(_fk_refine_calls, 2, "the common case is two refines");
+    var t1, f1 = vani_format_negotiate(d, vani_format_new(88200, 2, 16, SND_PCM_FORMAT_S16_LE));
+    assert_eq(vani_format_rate(f1), 96000, "88200 is inside the hull, listed nowhere: 96000");
+    var t2, f2 = vani_format_negotiate(d, vani_format_new(176400, 2, 16, SND_PCM_FORMAT_S16_LE));
+    assert_eq(vani_format_rate(f2), 192000, "176400 → 192000");
+    var t3, f3 = vani_format_negotiate(d, vani_format_new(72000, 2, 16, SND_PCM_FORMAT_S16_LE));
+    assert_eq(vani_format_rate(f3), 96000, "a tie (48000 / 96000) goes up");
+    var t4, f4 = vani_format_negotiate(d, vani_format_new(48000, 3, 16, SND_PCM_FORMAT_S16_LE));
+    assert_eq(vani_format_channels(f4), 4, "3 channels on a step-2 rule: 4 (tie up)");
+    var t5, f5 = vani_format_negotiate(d, vani_format_new(48000, 7, 16, SND_PCM_FORMAT_S16_LE));
+    assert_eq(vani_format_channels(f5), 8, "7 → 8");
+    _fk_refine_calls = 0;
+    _fk_refine_fail_at = 2;
+    _fk_refine_fail_errno = 0 - 19;
+    var t6, e6 = vani_format_negotiate(d, vani_format_new(88200, 2, 16, SND_PCM_FORMAT_S16_LE));
+    assert_eq(vani_err_code(e6), VANI_ERR_DISCONNECTED, "an unplug mid-walk: DISCONNECTED, not CHANNELS");
+    _fk_refine_calls = 0;
+    _fk_refine_fail_at = 3;
+    _fk_refine_fail_errno = 0 - 77;
+    var t7, e7 = vani_format_negotiate(d, vani_format_new(88200, 2, 16, SND_PCM_FORMAT_S16_LE));
+    assert_eq(vani_err_code(e7), VANI_ERR_HW_PARAMS, "EBADFD mid-walk: HW_PARAMS");
+    assert(vani_err_detail(e7) != 0, "naming the refusal");
+    _fk_refine_calls = 0;
+    _fk_refine_fail_at = 1;
+    _fk_refine_fail_errno = 0 - 77;
+    var t8, e8 = vani_format_negotiate(d, vani_format_default());
+    assert_eq(vani_err_code(e8), VANI_ERR_HW_PARAMS, "the first refine refused: HW_PARAMS");
+    assert(vani_err_detail(e8) != 0, "through _vani_refine_err");
+    _fk_refine_calls = 0;
+    _fk_refine_fail_at = 0;
+    _fk_dev_access = 16;               # RW_NONINTERLEAVED only
+    var t9, e9 = vani_format_negotiate(d, vani_format_default());
+    assert_eq(vani_err_code(e9), VANI_ERR_HW_PARAMS, "non-interleaved-only: HW_PARAMS, by name");
+    _fk_dev_access = 8;
+    _fk_cmin = 6;
+    _fk_cmax = 6;
+    _fk_dev_fmts = 4;
+    var t10, f10 = vani_format_negotiate(d, vani_format_default());
+    assert_eq(vani_format_channels(f10), 6, "a 6-channel-only device: 6");
+    return 0;
+}
+
+# ================================================================
+# Mixer value paths
+# ================================================================
+
+fn _fk_mixer(): i64 {
+    var t, m = vani_mixer_open(0);
+    if (is_ok(t) == 0) { return 0; }
+    return m;
+}
+
+fn test_fk_mixer_volume_end_to_end() {
+    _fk_reset();
+    _fk_ctl_reset();
+    var m = _fk_mixer();
+    assert(m != 0, "the fake control node opens");
+    var t1, v1 = vani_mixer_set_volume(m, "Master Playback Volume", 50);
+    assert_eq(_fk_ctl_value, 44, "0..87: 50% writes 44");
+    var cycles = 0;
+    var moved = 0;
+    while (cycles < 10) {
+        var tg, pg = vani_mixer_get_volume(m, "Master Playback Volume");
+        var ts, ps = vani_mixer_set_volume(m, "Master Playback Volume", pg);
+        if (_fk_ctl_value != 44) { moved = moved + 1; }
+        cycles = cycles + 1;
+    }
+    assert_eq(moved, 0, "ten read-then-write-back cycles leave it alone");
+    _fk_ctl_min = 0;
+    _fk_ctl_max = 100;
+    _fk_ctl_step = 5;
+    _fk_ctl_rejects = 0;
+    var p = 0;
+    while (p <= 100) {
+        var tp, vp = vani_mixer_set_volume(m, "Master Playback Volume", p);
+        p = p + 1;
+    }
+    assert_eq(_fk_ctl_rejects, 0, "0..100 step 5: every percent accepted");
+    _fk_ctl_min = 0 - 100;
+    _fk_ctl_max = 0;
+    _fk_ctl_rejects = 0;
+    p = 0;
+    while (p <= 100) {
+        var tq, vq = vani_mixer_set_volume(m, "Master Playback Volume", p);
+        p = p + 1;
+    }
+    assert_eq(_fk_ctl_rejects, 0, "-100..0 step 5 under the kernel's u64 test: every percent accepted");
+    _fk_ctl_min = 1;
+    _fk_ctl_max = 201;
+    _fk_ctl_step = 2;
+    _fk_ctl_value = 100;
+    cycles = 0;
+    while (cycles < 60) {
+        var tg2, pg2 = vani_mixer_get_volume(m, "Master Playback Volume");
+        var ts2, ps2 = vani_mixer_set_volume(m, "Master Playback Volume", pg2);
+        cycles = cycles + 1;
+    }
+    assert_eq(_fk_ctl_value, 100, "1..201 step 2: sixty cycles leave raw 100 alone (no creep)");
+    _fk_ctl_min = 0 - 9223372036854775807 - 1;
+    _fk_ctl_max = 9223372036854775807;
+    _fk_ctl_step = 0;
+    _fk_ctl_value = 0 - 6917529027641081856;
+    var tw, ew = vani_mixer_get_volume(m, "Master Playback Volume");
+    assert_eq(vani_err_code(ew), VANI_ERR_MIXER_ELEM, "LONG_MIN..LONG_MAX: Err, not SIGFPE");
+    return 0;
+}
+
+fn test_fk_mixer_mute_end_to_end() {
+    _fk_reset();
+    _fk_ctl_reset();
+    _fk_ctl_type = SNDRV_CTL_ELEM_TYPE_BOOLEAN;
+    var m = _fk_mixer();
+    var t1, v1 = vani_mixer_set_mute(m, "Master Playback Switch", 1);
+    assert_eq(_fk_ctl_value, 0, "muted writes switch 0");
+    var t2, v2 = vani_mixer_get_mute(m, "Master Playback Switch");
+    assert_eq(v2, 1, "and reads back muted");
+    var t3, v3 = vani_mixer_set_mute(m, "Master Playback Switch", 0);
+    assert_eq(_fk_ctl_value, 1, "unmuted writes switch 1");
+    var t4, v4 = vani_mixer_get_mute(m, "Master Playback Switch");
+    assert_eq(v4, 0, "and reads back unmuted");
+    return 0;
+}
+
+fn _fk_ctl_code(req, which): i64 {
+    _fk_ctl_reset();
+    _fk_ctl_fail_req = req;
+    _fk_ctl_fail_errno = 0 - 19;
+    if (which == 4) { _fk_ctl_type = SNDRV_CTL_ELEM_TYPE_BOOLEAN; }
+    if (which == 5) { _fk_ctl_type = SNDRV_CTL_ELEM_TYPE_BOOLEAN; }
+    if (which == 6) { _fk_ctl_type = SNDRV_CTL_ELEM_TYPE_BOOLEAN; }
+    if (which == 7) { _fk_ctl_type = SNDRV_CTL_ELEM_TYPE_BOOLEAN; }
+    var m = _fk_mixer();
+    var t = 0;
+    var e = 0;
+    if (which == 0) { var t0, e0 = vani_mixer_set_volume(m, "V", 50); t = t0; e = e0; }
+    if (which == 1) { var t1, e1 = vani_mixer_set_volume(m, "V", 50); t = t1; e = e1; }
+    if (which == 2) { var t2, e2 = vani_mixer_get_volume(m, "V"); t = t2; e = e2; }
+    if (which == 3) { var t3, e3 = vani_mixer_get_volume(m, "V"); t = t3; e = e3; }
+    if (which == 4) { var t4, e4 = vani_mixer_set_mute(m, "S", 1); t = t4; e = e4; }
+    if (which == 5) { var t5, e5 = vani_mixer_set_mute(m, "S", 1); t = t5; e = e5; }
+    if (which == 6) { var t6, e6 = vani_mixer_get_mute(m, "S"); t = t6; e = e6; }
+    if (which == 7) { var t7, e7 = vani_mixer_get_mute(m, "S"); t = t7; e = e7; }
+    if (is_ok(t) == 1) { return 0 - 1; }
+    return vani_err_code(e);
+}
+
+fn test_fk_mixer_unplug_every_site() {
+    _fk_reset();
+    var bad = 0;
+    if (_fk_ctl_code(SNDRV_CTL_IOCTL_ELEM_INFO, 0) != VANI_ERR_DISCONNECTED) { bad = bad + 1; }
+    if (_fk_ctl_code(SNDRV_CTL_IOCTL_ELEM_WRITE, 1) != VANI_ERR_DISCONNECTED) { bad = bad + 1; }
+    if (_fk_ctl_code(SNDRV_CTL_IOCTL_ELEM_INFO, 2) != VANI_ERR_DISCONNECTED) { bad = bad + 1; }
+    if (_fk_ctl_code(SNDRV_CTL_IOCTL_ELEM_READ, 3) != VANI_ERR_DISCONNECTED) { bad = bad + 1; }
+    if (_fk_ctl_code(SNDRV_CTL_IOCTL_ELEM_INFO, 4) != VANI_ERR_DISCONNECTED) { bad = bad + 1; }
+    if (_fk_ctl_code(SNDRV_CTL_IOCTL_ELEM_WRITE, 5) != VANI_ERR_DISCONNECTED) { bad = bad + 1; }
+    if (_fk_ctl_code(SNDRV_CTL_IOCTL_ELEM_INFO, 6) != VANI_ERR_DISCONNECTED) { bad = bad + 1; }
+    if (_fk_ctl_code(SNDRV_CTL_IOCTL_ELEM_READ, 7) != VANI_ERR_DISCONNECTED) { bad = bad + 1; }
+    assert_eq(bad, 0, "-ENODEV at each of the eight value-path ioctl sites: DISCONNECTED");
+    _fk_ctl_reset();
+    var m = _fk_mixer();
+    _fk_list_fail_call = 1;
+    _fk_ctl_fail_errno = 0 - 19;
+    var t1, e1 = vani_mixer_list_elements(m);
+    assert_eq(vani_err_code(e1), VANI_ERR_DISCONNECTED, "ELEM_LIST count pass: DISCONNECTED");
+    _fk_list_calls = 0;
+    _fk_list_fail_call = 2;
+    var t2, e2 = vani_mixer_list_elements(m);
+    assert_eq(vani_err_code(e2), VANI_ERR_DISCONNECTED, "ELEM_LIST fill pass: DISCONNECTED");
+    _fk_ctl_reset();
+    _fk_ctl_fail_req = SNDRV_CTL_IOCTL_ELEM_INFO;
+    _fk_ctl_fail_errno = 0 - 2;
+    var t3, e3 = vani_mixer_get_volume(m, "Nonexistent");
+    assert_eq(vani_err_code(e3), VANI_ERR_MIXER_ELEM, "-ENOENT stays MIXER_ELEM");
+    return 0;
+}
+
+# ================================================================
+# Opens: the errno, and allocation failure
+# ================================================================
+
+fn test_fk_open_errno_and_alloc_failure() {
+    _fk_reset();
+    _fk_open_errno = 0 - 16;
+    assert_eq(_audio_open_dir(0, 0, 0), 0 - 16, "a busy PCM: the open's -EBUSY comes through");
+    assert_eq(audio_open_playback(0, 0), 0, "audio_open_* still fold it to 0");
+    var t1, e1 = vani_open_playback(0, 0);
+    assert_eq(vani_err_code(e1), VANI_ERR_DEVICE_BUSY, "vani_open_playback: DEVICE_BUSY");
+    var t2, e2 = vani_open_capture(0, 0);
+    assert_eq(vani_err_code(e2), VANI_ERR_DEVICE_BUSY, "vani_open_capture: DEVICE_BUSY");
+    _fk_open_errno = 0 - 2;
+    var t3, e3 = vani_open_playback(0, 0);
+    assert_eq(vani_err_code(e3), VANI_ERR_DEVICE_OPEN, "-ENOENT: DEVICE_OPEN");
+    _fk_open_errno = 0;
+    var keep = ALLOC_MAX;
+    ALLOC_MAX = 0;
+    var t4, e4 = vani_mixer_open(0);
+    var mfd = _fk_last_open_fd;
+    ALLOC_MAX = keep;
+    assert_eq(vani_err_code(e4), VANI_ERR_MIXER_OPEN, "mixer handle alloc refused: MIXER_OPEN");
+    assert_eq(_fk_fd_open(mfd), 0, "and the control node was closed");
+    ALLOC_MAX = 0;
+    var t5, e5 = vani_open_playback(0, 0);
+    var pfd = _fk_last_open_fd;
+    ALLOC_MAX = keep;
+    assert_eq(vani_err_code(e5), VANI_ERR_DEVICE_OPEN, "PCM handle alloc refused: DEVICE_OPEN");
+    assert_eq(_fk_fd_open(pfd), 0, "and the PCM fd was closed");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    _fk_script = alloc(64);
+    _fk_script_st = alloc(64);
+    _fk_log = alloc(4096);
+    _fk_rates = alloc(64);
+    test_group("fake kernel: transport");
+    test_fk_reissue_once();
+    test_fk_unplug_reads_disconnected();
+    test_fk_overcap_is_short();
+    test_fk_ring_wrappers();
+    test_group("fake kernel: configure + presets + resume");
+    test_fk_presets_observed();
+    test_fk_failed_configure_cache();
+    test_fk_resume_decisions();
+    test_group("fake kernel: refine + negotiate");
+    test_fk_is_supported_asks_exact_format();
+    test_fk_negotiate_walk();
+    test_group("fake kernel: mixer");
+    test_fk_mixer_volume_end_to_end();
+    test_fk_mixer_mute_end_to_end();
+    test_fk_mixer_unplug_every_site();
+    test_group("fake kernel: opens");
+    test_fk_open_errno_and_alloc_failure();
+    var failed = assert_summary();
+    if (failed > 0) { return 1; }
+    return 0;
+}
+
+var ec = main();
+sys_exit(ec);

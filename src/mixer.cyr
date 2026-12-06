@@ -2,18 +2,19 @@
 # mixer.cyr — hardware mixer (volume/mute) via /dev/snd/controlC{N}
 #
 # Separate file descriptor from PCM. The control device exposes
-# "elements" (volume sliders, mute switches, source selectors) by
-# numeric ID. We expose volume + mute first; element listing comes
-# in v0.3.0.
+# "elements" (volume sliders, mute switches, source selectors); vani
+# reads and writes INTEGER volumes and BOOLEAN switches by element name,
+# and enumerates every element on the card (vani_mixer_list_elements).
+# (This header described a scaffold — "element listing comes in v0.3.0",
+# struct packing "for the implementation pass" — through 1.3.0; both
+# shipped at 0.3.0.)
 #
-# ALSA control ioctls take 200+ byte structs (snd_ctl_elem_info,
-# snd_ctl_elem_value). Filling those in pure Cyrius is mechanical
-# but verbose; this scaffold sets up the open/close lifecycle and
-# the ioctl number table, then leaves the per-call struct packing
-# for the implementation pass.
+# Name addressing: the four value calls name an element by iface MIXER,
+# device 0, subdevice 0, index 0 and its name — see
+# _vani_mixer_list_addressable for what that reaches and what it cannot.
 #
 # VaniMixer struct layout (16 bytes):
-#   +0: fd     — file descriptor for /dev/snd/controlC{N}
+#   +0: fd     — file descriptor for /dev/snd/controlC{N}; -1 once closed
 #   +8: card   — ALSA card number
 
 # ================================================================
@@ -40,15 +41,22 @@ enum AlsaCtl {
 # ================================================================
 # Path builder: /dev/snd/controlC{N}
 # ================================================================
-# Card numbers up to 99 are encoded as 1-2 decimal digits;
-# anything else returns 0 so the open() that follows fails
-# cleanly. Audit MED-1 (2026-04-30): the prior `card % 10`
-# encoding silently routed card 10 to controlC0.
+# Card numbers 0..99 are encoded as 1-2 decimal digits; any other card
+# is refused, and vani_mixer_open turns that into
+# Err(VANI_ERR_MIXER_OPEN) without opening anything. Audit MED-1
+# (2026-04-30): the prior `card % 10` encoding silently routed card 10 to
+# controlC0.
+#
+# vani_mixer_open builds the path into a 24-byte buffer on its own stack
+# ("/dev/snd/controlC99" plus its NUL is 20 bytes). Through 1.3.0 every
+# attempt, a failed one included, took 24 bytes from the bump heap that
+# is never given back. _vani_ctl_path keeps the allocating shape.
 
-fn _vani_ctl_path(card): i64 {
-    if (card < 0)  { return 0; }
-    if (card > 99) { return 0; }
-    var p = alloc(24);
+# Write the path and its NUL into `p` (at least 20 bytes). Returns 0, or
+# -1 without writing anything for a card outside 0..99.
+fn _vani_ctl_path_into(p, card): i64 {
+    if (card < 0)  { return 0 - 1; }
+    if (card > 99) { return 0 - 1; }
     store8(p,    47);  # /
     store8(p+1,  100); # d
     store8(p+2,  101); # e
@@ -74,6 +82,18 @@ fn _vani_ctl_path(card): i64 {
     store8(p + i, 48 + (card % 10));
     i = i + 1;
     store8(p + i, 0);
+    return 0;
+}
+
+# The allocating form: a fresh 24-byte path, or 0 for a card outside
+# 0..99 — and, since 1.3.1, for a refused allocation, where 1.3.0 stored
+# through the 0.
+fn _vani_ctl_path(card): i64 {
+    if (card < 0)  { return 0; }
+    if (card > 99) { return 0; }
+    var p = alloc(24);
+    if (p == 0) { return 0; }
+    _vani_ctl_path_into(p, card);
     return p;
 }
 
@@ -109,27 +129,39 @@ fn vani_mixer_open(card): i64 {
     # length-carrying `(name, namelen, flags)` shape, so the Linux
     # `sys_open(path, 2, 0)` below would read `namelen = 2` and mis-open
     # a 2-byte path AO_RDONLY. Fail closed until a control syscall band
-    # lands — mirrors `audio_open_capture`'s agnos branch in src/alsa.cyr.
+    # lands — mirrors the agnos capture arm of `_audio_open_dir` in
+    # src/alsa.cyr.
     return vani_err_result(VANI_ERR_MIXER_OPEN);
     #else
-    var path = _vani_ctl_path(card);
-    if (path == 0) { return vani_err_result(VANI_ERR_MIXER_OPEN); }
-    var fd = _vani_ctl_open(path);
+    var path[24];
+    if (_vani_ctl_path_into(&path, card) != 0) {
+        return vani_err_result(VANI_ERR_MIXER_OPEN);
+    }
+    var fd = _vani_ctl_open(&path);
     if (fd < 0) { return vani_err_result(VANI_ERR_MIXER_OPEN); }
     var m = alloc(16);
+    if (m == 0) {
+        # Heap exhausted: release the control node rather than strand it
+        # (through 1.3.0 this stored through the unchecked 0).
+        sys_close(fd);
+        return vani_err_result(VANI_ERR_MIXER_OPEN);
+    }
     store64(m, fd);
     store64(m + 8, card);
     return vani_ok(m);
     #endif
 }
 
-# Idempotent — see vani_close. The fd slot is zeroed after the close.
+# Idempotent — see vani_close. The fd slot is set to -1 after the close:
+# -1, not 0, because fd 0 is a real descriptor (open() returns it when
+# stdin is closed). Through 1.3.0 the marker was 0, so a control node
+# opened as fd 0 was never closed.
 fn vani_mixer_close(m): i64 {
     if (m == 0) { return 0; }
     var fd = load64(m);
-    if (fd == 0) { return 0; }
+    if (fd < 0) { return 0; }
     sys_close(fd);
-    store64(m, 0);
+    store64(m, 0 - 1);
     return 0;
 }
 
@@ -142,11 +174,53 @@ fn vani_mixer_card(m): i64 { return load64(m + 8); }
 # Builds the 272-byte snd_ctl_elem_info struct, runs ELEM_INFO,
 # returns 0 on success and fills `info` with the result. Callers
 # read type / access / count / integer.{min,max,step} from `info`.
+#
+# Name addressing. Every value call — vani_mixer_set_volume /
+# _get_volume / _set_mute / _get_mute — names its element the way this
+# helper does: iface MIXER, numid / device / subdevice / index all 0
+# (_ctl_elem_id_init). The kernel matches iface, device, subdevice and
+# name exactly and requires the index to fall inside the control's
+# range, so such an id only ever reaches index 0 of a MIXER element.
+# vani_mixer_list_elements lists every element on the card: entries
+# with index > 0 (a second ADC's "Capture Volume", HDMI IEC958
+# switches) share a name with index 0 and a name call silently reaches
+# index 0 instead; entries on other interfaces (CARD jack switches, PCM
+# channel maps) fail. _vani_mixer_list_addressable says which listed
+# entries a name call reaches. (Undocumented through 1.3.0; id-based
+# variants are a roadmap item.)
 
 fn _vani_mixer_elem_info(m, elem_name, info): i64 {
     memset(info, 0, CTL_ELEM_INFO_SIZE);
     _ctl_elem_id_init(info, SNDRV_CTL_ELEM_IFACE_MIXER, elem_name);
     return _audio_ioctl(vani_mixer_fd(m), SNDRV_CTL_IOCTL_ELEM_INFO, info);
+}
+
+# True when list entry `i` is one the name calls reach as itself: iface
+# MIXER, device 0, subdevice 0, index 0. Private.
+fn _vani_mixer_list_addressable(lh, i): bool {
+    var idp = vani_mixer_list_id_at(lh, i);
+    if (idp == 0) { return false; }
+    if (load32(idp + CTL_ELEM_ID_IFACE) != SNDRV_CTL_ELEM_IFACE_MIXER) { return false; }
+    if (load32(idp + CTL_ELEM_ID_DEVICE) != 0)    { return false; }
+    if (load32(idp + CTL_ELEM_ID_SUBDEVICE) != 0) { return false; }
+    return load32(idp + CTL_ELEM_ID_INDEX) == 0;
+}
+
+# ================================================================
+# Control-ioctl failure → Result
+# ================================================================
+# Once a card is gone (USB unplug, driver unbind), snd_card_disconnect
+# swaps every open file's f_op for snd_shutdown_f_ops, and every ioctl
+# on this fd answers -ENODEV until it is closed (sound/core/init.c,
+# snd_disconnect_ioctl). That maps to VANI_ERR_DISCONNECTED — close the
+# mixer — and anything else stays VANI_ERR_MIXER_ELEM with the site's
+# detail. Through 1.3.0 an unplugged card answered MIXER_ELEM "ELEM_INFO
+# failed", the same Err as a misspelled element name.
+fn _vani_mixer_ioctl_err(r, detail): i64 {
+    if (r == 0 - 19) {
+        return vani_err_result_msg(VANI_ERR_DISCONNECTED, detail);
+    }
+    return vani_err_result_msg(VANI_ERR_MIXER_ELEM, detail);
 }
 
 # ================================================================
@@ -156,8 +230,216 @@ fn _vani_mixer_elem_info(m, elem_name, info): i64 {
 # device). We translate "percent" 0..100 to the device's native
 # range and write the same value to all channels. Reading returns
 # the percent of channel 0 (left) — most consumers don't care about
-# per-channel skew at this layer; v0.4.0+ can add explicit
-# per-channel APIs if a use case appears.
+# per-channel skew at this layer.
+#
+# The mapping (1.3.1). Both directions round to nearest (halves up),
+# measured from `min`, with 0 and 100 pinned to min and max. Through
+# 1.3.0 both truncated, so they were not inverses: on a 0..87 HDA
+# Master, set 50 wrote 43, which read back as 49, and writing that 49
+# back wrote 42 — every read-then-write-back lowered the level one raw
+# step. Now raw -> percent -> raw is stable after one step on any range.
+#
+# The trade-off, for callers that step the volume: on an element with
+# fewer than 100 accepted values, neighbouring percents share a value,
+# so a ±1% request can map back to the current one — every interior
+# value on a 0..31 control, where 1.3.0's truncation always moved -1%
+# down a step (and never moved +1% up). Step by at least
+# ceil(100 / (N - 1)) percent, N being the element's value count, to
+# move one value each time.
+#
+# The range is checked before any of it: snd_ctl_elem_add never checks
+# min, max or step, so a user element (or a broken driver) can report an
+# inverted range or one whose span wraps an i64 — and a span of -1 made
+# get_volume divide LONG_MIN by -1, which kills the process with SIGFPE
+# on x86_64. A span above 2^56 is refused too, which leaves headroom for
+# span * 100 plus the rounding term; real ranges are 32-bit.
+
+enum VaniMixerRange {
+    VANI_MIXER_MAX_SPAN = 72057594037927936;   # 2^56
+}
+
+# True when the volume math can use [min, max]: not inverted, and
+# max - min neither wraps nor exceeds VANI_MIXER_MAX_SPAN. Pure.
+fn _vani_mixer_range_ok(min, max): bool {
+    if (max < min) { return false; }
+    var span = max - min;
+    if (span < 0) { return false; }
+    if (span > VANI_MIXER_MAX_SPAN) { return false; }
+    return true;
+}
+
+# percent -> native value in [min, max]. Pure.
+fn _vani_mixer_pct_to_raw(min, max, percent): i64 {
+    if (!_vani_mixer_range_ok(min, max)) { return min; }
+    if (percent <= 0)   { return min; }
+    if (percent >= 100) { return max; }
+    return min + ((max - min) * percent + 50) / 100;
+}
+
+# native value -> percent 0..100. A value outside [min, max] (nothing
+# makes the kernel keep it inside) is clamped BEFORE scaling, so
+# (raw - min) * 100 cannot wrap. Pure.
+fn _vani_mixer_raw_to_pct(min, max, raw): i64 {
+    if (!_vani_mixer_range_ok(min, max)) { return 0; }
+    if (max == min) { return 0; }
+    if (raw <= min) { return 0; }
+    if (raw >= max) { return 100; }
+    var span = max - min;
+    return ((raw - min) * 100 + span / 2) / span;
+}
+
+# integer.step (ELEM_INFO +96): 0 or 1 means any value in [min, max]. With
+# a step the kernel takes only some values — sanity_check_int_value() in
+# sound/core/control.c fails the whole ELEM_WRITE with -EINVAL on a
+# remainder. That check always runs for a user-defined element
+# (snd_ctl_elem_user_put) and for every element on a kernel built with
+# CONFIG_SND_CTL_INPUT_VALIDATION. Through 1.3.0 set_volume ignored the
+# step, so on a 0..100 step-5 element 80 of the 101 percents failed with
+# "ELEM_WRITE failed".
+#
+# The kernel's test is on the value as a u64: (u64)v % step must be 0.
+# For v >= 0 that is "a multiple of step". For v < 0 it is not: (u64)v is
+# 2^64 + v, so the accepted negatives are v ≡ -(2^64 mod step) (mod step)
+# — the true multiples only when step is a power of two. On a -100..0
+# step-5 element the kernel takes -96, -91, …, -1 and 0, and refuses -100
+# (amixer fails the same way). So the accepted values in [min, max] are
+# up to two arithmetic progressions with spacing `step`, one below 0 and
+# one from 0 up, and the volume maps percent onto their INDEX: set writes
+# value(pct_to_raw(0, N - 1, p)); get answers raw_to_pct(0, N - 1, the
+# nearest index). Every write is a value the kernel accepts, and the
+# round-trip property above carries over to the index, so
+# set_volume(get_volume()) settles after one cycle. 1.3.1's first draft
+# rounded to nearest and then snapped to the nearest multiple — two
+# roundings, both upward on a tie, so set(get()) climbed one step per
+# cycle on some stepped elements (0..201 step 2 from 100 to 200).
+#
+# The lattice, in a 48-byte caller buffer (VaniMixerLattice):
+enum VaniMixerLattice {
+    VANI_LAT_SIZE  = 48;
+    VANI_LAT_A_NEG = 0;    # first accepted value below 0
+    VANI_LAT_N_NEG = 8;    # how many below 0
+    VANI_LAT_A_POS = 16;   # first accepted value from 0 up
+    VANI_LAT_N_POS = 24;   # how many from 0 up
+    VANI_LAT_STEP  = 32;   # spacing (1 when the element has no step)
+    VANI_LAT_TOTAL = 40;   # N = N_NEG + N_POS
+}
+
+# 2^64 mod step, without u64 arithmetic: 2^63 mod step is
+# (LONG_MAX mod step + 1) mod step. 2 <= step <= 2^56. Pure.
+fn _vani_mixer_u64_wrap_rem(step): i64 {
+    var t = (9223372036854775807 % step + 1) % step;
+    return (t * 2) % step;
+}
+
+# v mod m in [0, m), whatever v's sign. Pure.
+fn _vani_mixer_mod(v, m): i64 {
+    var r = v % m;
+    if (r < 0) { r = r + m; }
+    return r;
+}
+
+# Fill `lat` with the accepted values of [min, max] (range_ok already
+# checked) for an element with this `step`. Returns N, the count; 0 when
+# no value in the range passes the kernel's test. A step above
+# VANI_MIXER_MAX_SPAN is refused by the callers before this. Pure.
+fn _vani_mixer_lattice(lat, min, max, step): i64 {
+    var st = step;
+    if (st < 1) { st = 1; }
+    var neg_res = 0;
+    if (st > 1) {
+        neg_res = _vani_mixer_mod(st - _vani_mixer_u64_wrap_rem(st), st);
+    }
+    var a_neg = 0;
+    var n_neg = 0;
+    if (min < 0) {
+        var hi_neg = max;
+        if (hi_neg > 0 - 1) { hi_neg = 0 - 1; }
+        var first = min + _vani_mixer_mod(neg_res - _vani_mixer_mod(min, st), st);
+        if (first <= hi_neg) {
+            var last = hi_neg - _vani_mixer_mod(_vani_mixer_mod(hi_neg, st) - neg_res, st);
+            a_neg = first;
+            n_neg = (last - first) / st + 1;
+        }
+    }
+    var a_pos = 0;
+    var n_pos = 0;
+    var lo_pos = min;
+    if (lo_pos < 0) { lo_pos = 0; }
+    if (lo_pos <= max) {
+        var fp = lo_pos + _vani_mixer_mod(0 - lo_pos, st);
+        if (fp <= max) {
+            a_pos = fp;
+            n_pos = (max - fp) / st + 1;
+        }
+    }
+    store64(lat + VANI_LAT_A_NEG, a_neg);
+    store64(lat + VANI_LAT_N_NEG, n_neg);
+    store64(lat + VANI_LAT_A_POS, a_pos);
+    store64(lat + VANI_LAT_N_POS, n_pos);
+    store64(lat + VANI_LAT_STEP, st);
+    store64(lat + VANI_LAT_TOTAL, n_neg + n_pos);
+    return n_neg + n_pos;
+}
+
+# The i-th accepted value, i in [0, N). Pure.
+fn _vani_mixer_lat_value(lat, i): i64 {
+    var n_neg = load64(lat + VANI_LAT_N_NEG);
+    var st = load64(lat + VANI_LAT_STEP);
+    if (i < n_neg) { return load64(lat + VANI_LAT_A_NEG) + i * st; }
+    return load64(lat + VANI_LAT_A_POS) + (i - n_neg) * st;
+}
+
+# The index of the accepted value nearest `raw` (a tie goes up). `raw`
+# is clamped into [min, max] by the caller first, so no difference here
+# can wrap. Pure.
+fn _vani_mixer_lat_index(lat, raw): i64 {
+    var st = load64(lat + VANI_LAT_STEP);
+    var n_neg = load64(lat + VANI_LAT_N_NEG);
+    var n_pos = load64(lat + VANI_LAT_N_POS);
+    var best = 0;
+    var best_d = 0 - 1;
+    if (n_neg > 0) {
+        var a = load64(lat + VANI_LAT_A_NEG);
+        var k = 0;
+        if (raw > a) { k = (raw - a + st / 2) / st; }
+        if (k > n_neg - 1) { k = n_neg - 1; }
+        var d = raw - (a + k * st);
+        if (d < 0) { d = 0 - d; }
+        best = k;
+        best_d = d;
+    }
+    if (n_pos > 0) {
+        var a2 = load64(lat + VANI_LAT_A_POS);
+        var k2 = 0;
+        if (raw > a2) { k2 = (raw - a2 + st / 2) / st; }
+        if (k2 > n_pos - 1) { k2 = n_pos - 1; }
+        var d2 = raw - (a2 + k2 * st);
+        if (d2 < 0) { d2 = 0 - d2; }
+        if (best_d < 0) {
+            best = n_neg + k2;
+        } else {
+            if (d2 <= best_d) { best = n_neg + k2; }
+        }
+    }
+    return best;
+}
+
+# percent -> the value set_volume writes: an accepted value of [min, max].
+# The caller has checked range_ok and N > 0. Pure.
+fn _vani_mixer_pct_to_value(lat, percent): i64 {
+    var n = load64(lat + VANI_LAT_TOTAL);
+    return _vani_mixer_lat_value(lat, _vani_mixer_pct_to_raw(0, n - 1, percent));
+}
+
+# A raw value -> the percent get_volume answers, through its nearest
+# accepted value's index. `raw` is clamped into [min, max] first. Pure.
+fn _vani_mixer_value_to_pct(lat, min, max, raw): i64 {
+    var v = raw;
+    if (v < min) { v = min; }
+    if (v > max) { v = max; }
+    var n = load64(lat + VANI_LAT_TOTAL);
+    return _vani_mixer_raw_to_pct(0, n - 1, _vani_mixer_lat_index(lat, v));
+}
 
 fn vani_mixer_set_volume(m, elem_name, percent): i64 {
     if (m == 0)         { return vani_err_result(VANI_ERR_MIXER_ELEM); }
@@ -168,7 +450,7 @@ fn vani_mixer_set_volume(m, elem_name, percent): i64 {
     var info[272];
     var r = _vani_mixer_elem_info(m, elem_name, &info);
     if (r < 0) {
-        return vani_err_result_msg(VANI_ERR_MIXER_ELEM, "ELEM_INFO failed");
+        return _vani_mixer_ioctl_err(r, "ELEM_INFO failed");
     }
     var t = load32(&info + CTL_ELEM_INFO_TYPE);
     if (t != SNDRV_CTL_ELEM_TYPE_INTEGER) {
@@ -177,9 +459,24 @@ fn vani_mixer_set_volume(m, elem_name, percent): i64 {
     }
     var min = load64(&info + CTL_ELEM_INFO_INTEGER_MIN);
     var max = load64(&info + CTL_ELEM_INFO_INTEGER_MAX);
+    var step = load64(&info + CTL_ELEM_INFO_INTEGER_STEP);
+    if (!_vani_mixer_range_ok(min, max)) {
+        return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
+          "ELEM_INFO integer range unusable");
+    }
+    if (step > VANI_MIXER_MAX_SPAN) {
+        return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
+          "ELEM_INFO integer step unusable");
+    }
+    var lat[48];
+    if (_vani_mixer_lattice(&lat, min, max, step) == 0) {
+        return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
+          "no value in the element's range passes its step");
+    }
     var count = load32(&info + CTL_ELEM_INFO_COUNT);
     if (count == 0) {
-        return vani_err_result(VANI_ERR_MIXER_ELEM);
+        return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
+          "ELEM_INFO count is zero");
     }
     # `count` is kernel-supplied and drives the store loop below into a
     # fixed 1224-byte stack buffer. Unbounded through 1.1.4: writes start
@@ -195,15 +492,13 @@ fn vani_mixer_set_volume(m, elem_name, percent): i64 {
     # of an actual overflow on a correct kernel is disputed — the 1.2.0
     # sweep's verifiers split LOW/MEDIUM on it — but the guard is one
     # comparison and the alternative is trusting a u32 from a driver.
-    if (count < 0) {
-        return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
-          "ELEM_INFO negative count");
-    }
+    # load32 zero-extends, so a u32 at or above 2^31 arrives large and
+    # positive and this bound catches it; there is no negative case.
     if (count > CTL_ELEM_VALUE_MAX_COUNT) {
         return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
           "ELEM_INFO count exceeds value-union extent");
     }
-    var target = min + (max - min) * percent / 100;
+    var target = _vani_mixer_pct_to_value(&lat, percent);
 
     var val[1224];
     memset(&val, 0, CTL_ELEM_VALUE_SIZE);
@@ -215,7 +510,7 @@ fn vani_mixer_set_volume(m, elem_name, percent): i64 {
     }
     r = _audio_ioctl(vani_mixer_fd(m), SNDRV_CTL_IOCTL_ELEM_WRITE, &val);
     if (r < 0) {
-        return vani_err_result_msg(VANI_ERR_MIXER_ELEM, "ELEM_WRITE failed");
+        return _vani_mixer_ioctl_err(r, "ELEM_WRITE failed");
     }
     return vani_ok(percent);
 }
@@ -227,7 +522,7 @@ fn vani_mixer_get_volume(m, elem_name): i64 {
     var info[272];
     var r = _vani_mixer_elem_info(m, elem_name, &info);
     if (r < 0) {
-        return vani_err_result_msg(VANI_ERR_MIXER_ELEM, "ELEM_INFO failed");
+        return _vani_mixer_ioctl_err(r, "ELEM_INFO failed");
     }
     var t = load32(&info + CTL_ELEM_INFO_TYPE);
     if (t != SNDRV_CTL_ELEM_TYPE_INTEGER) {
@@ -236,7 +531,17 @@ fn vani_mixer_get_volume(m, elem_name): i64 {
     }
     var min = load64(&info + CTL_ELEM_INFO_INTEGER_MIN);
     var max = load64(&info + CTL_ELEM_INFO_INTEGER_MAX);
-    if (max == min) {
+    var step = load64(&info + CTL_ELEM_INFO_INTEGER_STEP);
+    if (!_vani_mixer_range_ok(min, max)) {
+        return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
+          "ELEM_INFO integer range unusable");
+    }
+    if (step > VANI_MIXER_MAX_SPAN) {
+        return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
+          "ELEM_INFO integer step unusable");
+    }
+    var lat[48];
+    if (_vani_mixer_lattice(&lat, min, max, step) <= 1) {
         return vani_ok(0);
     }
 
@@ -245,33 +550,45 @@ fn vani_mixer_get_volume(m, elem_name): i64 {
     _ctl_elem_id_init(&val, SNDRV_CTL_ELEM_IFACE_MIXER, elem_name);
     r = _audio_ioctl(vani_mixer_fd(m), SNDRV_CTL_IOCTL_ELEM_READ, &val);
     if (r < 0) {
-        return vani_err_result_msg(VANI_ERR_MIXER_ELEM, "ELEM_READ failed");
+        return _vani_mixer_ioctl_err(r, "ELEM_READ failed");
     }
-    var raw = load64(&val + CTL_ELEM_VALUE_INT_BASE);
     # `raw` is kernel-supplied; nothing guarantees it lands inside
-    # [min,max], and the caller's contract is a percentage. Clamp rather
-    # than hand back a nonsense number.
-    var percent = (raw - min) * 100 / (max - min);
-    if (percent < 0)   { percent = 0; }
-    if (percent > 100) { percent = 100; }
-    return vani_ok(percent);
+    # [min,max] or on the step, and the caller's contract is a percentage,
+    # so it is clamped and mapped through its nearest accepted value
+    # rather than handed back as a nonsense number.
+    var raw = load64(&val + CTL_ELEM_VALUE_INT_BASE);
+    return vani_ok(_vani_mixer_value_to_pct(&lat, min, max, raw));
 }
 
 # ================================================================
 # Mute — read / write
 # ================================================================
 # Mute switches are BOOLEAN-typed in ALSA: value 0 = muted, 1 = on.
-# Vani's `muted` arg is the human direction (1 = muted), so we
-# invert when writing.
+# Vani's `muted` arg is the human direction (1 = muted, 0 = sound on),
+# so we invert when writing. Any other `muted` is refused with
+# VANI_ERR_MIXER_ELEM before any ioctl (1.3.1): through 1.3.0 every
+# value but exactly 1 — 2, -1, a flag word like state & MUTE_BIT —
+# meant UNmute, the opposite of a C-style truthy request, and the call
+# returned Ok(muted).
+
+# The switch value for a validated `muted` (0 or 1), and back. Pure.
+fn _vani_mixer_mute_to_switch(muted): i64 {
+    return if (muted == 1) { 0 } else { 1 };
+}
+fn _vani_mixer_switch_to_mute(sw): i64 {
+    return if (sw == 0) { 1 } else { 0 };
+}
 
 fn vani_mixer_set_mute(m, elem_name, muted): i64 {
     if (m == 0)         { return vani_err_result(VANI_ERR_MIXER_ELEM); }
     if (elem_name == 0) { return vani_err_result(VANI_ERR_MIXER_ELEM); }
+    if (muted < 0)      { return vani_err_result(VANI_ERR_MIXER_ELEM); }
+    if (muted > 1)      { return vani_err_result(VANI_ERR_MIXER_ELEM); }
 
     var info[272];
     var r = _vani_mixer_elem_info(m, elem_name, &info);
     if (r < 0) {
-        return vani_err_result_msg(VANI_ERR_MIXER_ELEM, "ELEM_INFO failed");
+        return _vani_mixer_ioctl_err(r, "ELEM_INFO failed");
     }
     var t = load32(&info + CTL_ELEM_INFO_TYPE);
     if (t != SNDRV_CTL_ELEM_TYPE_BOOLEAN) {
@@ -281,15 +598,16 @@ fn vani_mixer_set_mute(m, elem_name, muted): i64 {
     var count = load32(&info + CTL_ELEM_INFO_COUNT);
     # Same unbounded-count stack overflow as vani_mixer_set_volume; this
     # path additionally had no count == 0 guard. Both closed at 1.2.0.
-    if (count <= 0) {
+    # (load32 zero-extends: no negative case, as in set_volume.)
+    if (count == 0) {
         return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
-          "ELEM_INFO count is zero or negative");
+          "ELEM_INFO count is zero");
     }
     if (count > CTL_ELEM_VALUE_MAX_COUNT) {
         return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
           "ELEM_INFO count exceeds value-union extent");
     }
-    var alsa_value = if (muted == 1) { 0 } else { 1 };
+    var alsa_value = _vani_mixer_mute_to_switch(muted);
 
     var val[1224];
     memset(&val, 0, CTL_ELEM_VALUE_SIZE);
@@ -301,7 +619,7 @@ fn vani_mixer_set_mute(m, elem_name, muted): i64 {
     }
     r = _audio_ioctl(vani_mixer_fd(m), SNDRV_CTL_IOCTL_ELEM_WRITE, &val);
     if (r < 0) {
-        return vani_err_result_msg(VANI_ERR_MIXER_ELEM, "ELEM_WRITE failed");
+        return _vani_mixer_ioctl_err(r, "ELEM_WRITE failed");
     }
     return vani_ok(muted);
 }
@@ -317,7 +635,7 @@ fn vani_mixer_get_mute(m, elem_name): i64 {
     var info[272];
     var ir = _vani_mixer_elem_info(m, elem_name, &info);
     if (ir < 0) {
-        return vani_err_result_msg(VANI_ERR_MIXER_ELEM, "ELEM_INFO failed");
+        return _vani_mixer_ioctl_err(ir, "ELEM_INFO failed");
     }
     var t = load32(&info + CTL_ELEM_INFO_TYPE);
     if (t != SNDRV_CTL_ELEM_TYPE_BOOLEAN) {
@@ -330,11 +648,10 @@ fn vani_mixer_get_mute(m, elem_name): i64 {
     _ctl_elem_id_init(&val, SNDRV_CTL_ELEM_IFACE_MIXER, elem_name);
     var r = _audio_ioctl(vani_mixer_fd(m), SNDRV_CTL_IOCTL_ELEM_READ, &val);
     if (r < 0) {
-        return vani_err_result_msg(VANI_ERR_MIXER_ELEM, "ELEM_READ failed");
+        return _vani_mixer_ioctl_err(r, "ELEM_READ failed");
     }
     var alsa_value = load64(&val + CTL_ELEM_VALUE_INT_BASE);
-    var muted = if (alsa_value == 0) { 1 } else { 0 };
-    return vani_ok(muted);
+    return vani_ok(_vani_mixer_switch_to_mute(alsa_value));
 }
 
 # ================================================================
@@ -342,13 +659,26 @@ fn vani_mixer_get_mute(m, elem_name): i64 {
 # ================================================================
 # Two-step ELEM_LIST: first call with space=0 returns the count,
 # second call with space=count fills an array of snd_ctl_elem_id
-# structs. Caller owns the returned buffer and the count.
+# structs.
 #
 # Returns Result<list_handle> where list_handle is a 24-byte
 # struct:
-#   +0  count    i64
+#   +0  count    i64 — entries actually filled (the fill pass's `used`)
 #   +8  pids     ptr to count × 64-byte snd_ctl_elem_id
-#   +16 capacity i64 (= count × 64; for free-by-caller if needed)
+#   +16 capacity i64 — bytes allocated for pids (the count pass × 64);
+#                      informational only
+#
+# Lifetime: the list belongs to the caller (vani keeps no reference and
+# never reuses or overwrites it), but it is NEVER released. The handle
+# and the id array both come from alloc(), the bump allocator, which has
+# no per-block free, and vani has no list-free entry point. Each call
+# costs count × 64 + 24 bytes for the life of the process (at most about
+# 256 KB, count being capped at VANI_MIXER_MAX_ELEMS), so enumerate once
+# and keep the handle rather than re-listing on a timer. Never pass
+# either pointer to fl_free: on a bump block it writes its link into the
+# 16 bytes before the block, which after the usual open-then-list
+# sequence are the mixer handle's fd. (Through 1.3.0 this comment called
+# the list "free-by-caller".)
 
 enum VaniMixerListLayout {
     VANI_LIST_SIZE     = 24;
@@ -379,7 +709,11 @@ fn vani_mixer_list_id_at(lh, i): i64 {
 }
 
 # Copy the name of the i-th element into `out` (must be ≥ 45 bytes).
-# Returns out, or 0 if i is out of range.
+# Returns out, or 0 if i is out of range. The name alone does not
+# identify the element: a name call reaches index 0 of the MIXER
+# element of that name (see _vani_mixer_list_addressable), so check the
+# entry's iface / device / subdevice / index through
+# vani_mixer_list_id_at before handing its name to the value calls.
 fn vani_mixer_list_name(lh, i, out): i64 {
     var idp = vani_mixer_list_id_at(lh, i);
     if (idp == 0) { return 0; }
@@ -395,17 +729,13 @@ fn vani_mixer_list_elements(m): i64 {
     memset(&list, 0, CTL_ELEM_LIST_SIZE);
     var r = _audio_ioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &list);
     if (r < 0) {
-        return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
-          "ELEM_LIST count pass failed");
+        return _vani_mixer_ioctl_err(r, "ELEM_LIST count pass failed");
     }
     var count = load32(&list + CTL_ELEM_LIST_COUNT);
     # Untrusted: `count` comes straight from the kernel and sizes the
     # allocation below. Reject anything past the sane ceiling rather
-    # than multiplying it by 64 first.
-    if (count < 0) {
-        return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
-          "ELEM_LIST negative count");
-    }
+    # than multiplying it by 64 first. (load32 zero-extends: a u32 at or
+    # above 2^31 arrives large, not negative, and is caught here.)
     if (count > VANI_MIXER_MAX_ELEMS) {
         return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
           "ELEM_LIST count exceeds bound");
@@ -437,19 +767,17 @@ fn vani_mixer_list_elements(m): i64 {
     store64(&list + CTL_ELEM_LIST_PIDS,   pids);
     r = _audio_ioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &list);
     if (r < 0) {
-        return vani_err_result_msg(VANI_ERR_MIXER_ELEM,
-          "ELEM_LIST fill pass failed");
+        return _vani_mixer_ioctl_err(r, "ELEM_LIST fill pass failed");
     }
     var used = load32(&list + CTL_ELEM_LIST_USED);
 
-    # `used` is the kernel's count for the *fill* pass and is what
-    # vani_mixer_list_id_at bounds every index against — but the array
-    # was sized from the *count* pass. The card's element set can change
-    # between the two ioctls (hotplug, a driver adding controls), and a
-    # broken or hostile driver can simply report more than it wrote. If
-    # used > count, every caller iterating 0..used-1 reads past the
-    # allocation. Clamp to what we actually allocated.
-    if (used < 0)     { used = 0; }
+    # `used` is what vani_mixer_list_id_at bounds every index against,
+    # and the array was sized from the COUNT pass. The kernel computes
+    # `used` itself and stops at `space`, so a correct kernel never
+    # reports used > count; the clamp is defensive, against a broken
+    # kernel, and keeps every index inside the allocation. What a race
+    # really does — elements added between the two passes — is truncate:
+    # the list holds the first `count` elements, not every one.
     if (used > count) { used = count; }
 
     var lh = alloc(VANI_LIST_SIZE);
