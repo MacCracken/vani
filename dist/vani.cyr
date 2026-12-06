@@ -132,13 +132,22 @@ enum AlsaIoctl {
 # compiled for agnos but unreachable there, as the agnos mixer open
 # always fails. Through 1.2.6 those sites compiled for agnos only
 # because an older yukti bundle set a placeholder ioctl number (9001)
-# for that target. Everywhere else this is the plain syscall.
+# for that target. Windows fails closed the same way (1.2.11): PE does
+# not route ioctl #16, so the raw syscall already returned -38 there,
+# but every PE build warned at it; the stdlib's own Windows sys_ioctl
+# is the same -38 stub. Both opens refuse on Windows, so no fd reaches
+# this on PE. Everywhere else this is the plain syscall.
 fn _audio_ioctl(fd, request, argp): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0 - 38;
     #endif
+    #ifdef CYRIUS_TARGET_WIN
+    return 0 - 38;
+    #endif
     #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
     return syscall(SYS_IOCTL, fd, request, argp);
+    #endif
     #endif
 }
 
