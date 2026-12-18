@@ -2,7 +2,8 @@
 
 **Status:** **RESOLVED** in vani 1.3.2 (2026-12-18), on cyrius 6.7.21 (sakshi 2.7.1). `vani_observability_enable`
 calls the public `sakshi_clock_init()` and keeps its answers: -1 on x86 without an invariant TSC, 0 on agnos.
-CHANGELOG [1.3.2].
+Two rare x86 cases that read 0 now read -1: no calibration window succeeded, or another thread is still inside
+sakshi's first setup. CHANGELOG [1.3.2].
 **Placement:** the first vani release on a cyrius pin whose `lib/sakshi.cyr` is ≥ 2.6.0.
 **Discovered:** 2026-12-07, sakshi 2.6.2's roadmap pass (the private names sakshi's consumers call).
 **Severity:** Low. Nothing is broken today. sakshi 3.0 makes these names file-private, and this build then fails.

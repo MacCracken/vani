@@ -10,7 +10,7 @@
 
 | Field | Value |
 |-------|-------|
-| Current version | `1.3.2` (stable — **patch**: `vani_observability_enable` calls sakshi's public `sakshi_clock_init()` instead of two sakshi privates, keeping its answers; pin 6.7.21. No public fn added, removed or re-aritied — CHANGELOG [1.3.2]) |
+| Current version | `1.3.2` (stable — **patch**: `vani_observability_enable` calls sakshi's public `sakshi_clock_init()` instead of two sakshi privates, keeping its answers but for two rare x86 cases that now read -1 (CHANGELOG [1.3.2] *Changed*); pin 6.7.21. No public fn added, removed or re-aritied — CHANGELOG [1.3.2]) |
 | Released | 2026-12-18 |
 | Cyrius toolchain pin | `6.7.21` (since 1.3.2; `6.7.18` at 1.3.0–1.3.1, `6.7.9` at 1.2.11, `6.7.5` at 1.2.10, `6.6.18` at 1.2.9, `6.6.6` at 1.2.7–1.2.8) |
 | Bundle toolchain floor | **`dist/vani-core.cyr` ≥ 6.7.3** (`bool` returns; through 1.2.11 it compiled on 6.6.2) · **`dist/vani.cyr` ≥ 6.7.19** (since 1.3.2: `sakshi_clock_init` arrived with sakshi 2.6.0; 6.7.16 at 1.3.0–1.3.1). Measured by compiling each bundle under the pins either side (6.7.2 / 6.7.18 refuse). A consumer moves its pin before re-vendoring |
