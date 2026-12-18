@@ -50,8 +50,8 @@ jobs:
 
       # vani is ALL-STDLIB (yukti/patra folded into cyrius 6.4.3; no git
       # deps), and cyrius.lock IS committed: since cyrius 6.5.16 `cyrius
-      # deps` locks the stdlib snapshot it vendors into lib/ (45 leaves at
-      # the 6.7.18 pin). This step used to say no lock was committed while
+      # deps` locks the stdlib snapshot it vendors into lib/ (46 leaves at
+      # the 6.7.21 pin). This step used to say no lock was committed while
       # one was, and that lock had gone stale: 112 rows, 67 of them for
       # leaves the pin does not vendor, written from a lib/ that was never
       # cleared. `--verify` now hashes the fresh lib/ against the committed
@@ -280,7 +280,7 @@ jobs:
 
       - name: Test (x86_64 without an invariant TSC)
         # vani_observability_enable refuses (-1) on such a CPU, because
-        # sakshi's clock init would exit the calling thread there (R2-04).
+        # every sakshi event would cost a clock syscall there (R2-04).
         # The qemu64 CPU model has no invariant TSC; the suite must still
         # pass under it. qemu-user comes from the step above.
         run: |
@@ -289,7 +289,7 @@ jobs:
           qemu-x86_64 -cpu qemu64 build/vani_suite
 
       - name: Test (agnos arms, host model)
-        # The Linux suite never compiles src/alsa.cyr's agnos arms; this
+        # The Linux suite never compiles vani's agnos arms; this
         # runs them on the host over a model of the agnos snd band
         # (scripts/agnos-model-test.sh, tests/agnos/). Added at 1.3.1.
         run: |

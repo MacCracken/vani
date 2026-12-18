@@ -1,12 +1,12 @@
 # tests/agnos/vani_agnos_model.tcyr — vani's agnos arms on the host
 #
 # Run through scripts/agnos-model-test.sh, which first writes
-# build/agnos_model/alsa.cyr: src/alsa.cyr with CYRIUS_TARGET_AGNOS renamed
-# to VANI_AGNOS_MODEL. Defining that here compiles vani's agnos arms on
-# the host while the stdlib stays Linux; tests/agnos/agnos_kernel.cyr
-# supplies the sys_snd_* calls those arms make. The include list mirrors
-# src/lib.cyr with the generated alsa in place of src/alsa.cyr — keep the
-# two in step.
+# build/agnos_model/{alsa,error}.cyr: src/alsa.cyr and src/error.cyr with
+# CYRIUS_TARGET_AGNOS renamed to VANI_AGNOS_MODEL. Defining that here
+# compiles vani's agnos arms on the host while the stdlib stays Linux;
+# tests/agnos/agnos_kernel.cyr supplies the sys_snd_* calls those arms
+# make. The include list mirrors src/lib.cyr with the generated files in
+# place of src/alsa.cyr and src/error.cyr — keep the two in step.
 #
 # Every agnos repair of the 1.3.1 sweep is pinned here; through 1.3.0 the
 # agnos arms were reachable by no test, and the repair review reverted
@@ -32,7 +32,7 @@ include "lib/yukti.cyr"
 include "lib/sakshi.cyr"
 include "tests/agnos/agnos_kernel.cyr"
 include "build/agnos_model/alsa.cyr"
-include "src/error.cyr"
+include "build/agnos_model/error.cyr"
 include "src/format.cyr"
 include "src/buffer.cyr"
 include "src/device.cyr"
@@ -233,6 +233,20 @@ fn test_agnos_vani_level() {
     return 0;
 }
 
+# sakshi on agnos: sakshi_clock_init() answers SK_CLOCK_REFERENCE there by
+# design (the kernel clock is its only source). vani refuses that answer on
+# x86 hosts, and agnos is x86 too, so the exemption is its own row (1.3.2).
+fn sakshi_clock_init(): i64 { return SK_CLOCK_REFERENCE; }
+
+fn test_agnos_observability_enables() {
+    vani_observability_disable();
+    assert_eq(vani_observability_enable(), 0, "enable() on agnos: 0 on the reference clock");
+    var on: bool = vani_observability_is_enabled();
+    assert(on, "and observability is on");
+    vani_observability_disable();
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_group("agnos model: snd_config word + can_set");
@@ -247,6 +261,7 @@ fn main() {
     test_agnos_handle_alloc_failure();
     test_group("agnos model: vani layer");
     test_agnos_vani_level();
+    test_agnos_observability_enables();
     var failed = assert_summary();
     if (failed > 0) { return 1; }
     return 0;

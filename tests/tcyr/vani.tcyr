@@ -2114,10 +2114,10 @@ fn test_err_result_helpers() {
 }
 
 # enable() may refuse since 1.3.1 (R2-04): on x86 without an invariant
-# TSC (QEMU TCG CPU models, KVM guests without +invtsc) sakshi's clock
-# init would exit the calling thread, so enable answers -1 and stays
-# off. The assertions follow the answer, so the suite holds on such a
-# host too, and both answers keep the flag consistent with the return.
+# TSC (QEMU TCG CPU models, KVM guests without +invtsc) every sakshi
+# event costs a clock syscall, so enable answers -1 and stays off. The
+# assertions follow the answer, so the suite holds on such a host too,
+# and both answers keep the flag consistent with the return.
 fn test_observability_toggle_defaults_silent() {
     assert_eq(vani_observability_is_enabled(), 0, "silent by default");
     var er = vani_observability_enable();
@@ -3011,8 +3011,8 @@ fn test_result_unwrap_err_ends_the_process() {
 fn test_observability_emits_through_sakshi() {
     vani_observability_disable();
     if (vani_observability_enable() != 0) {
-        # No invariant TSC: vani refused and never touched sakshi's clock,
-        # which is the behaviour under test on such a host (R2-04).
+        # No invariant TSC: vani refused, which is the behaviour under
+        # test on such a host (R2-04).
         assert_eq(vani_observability_is_enabled(), 0, "refused enable stays off");
         return 0;
     }
@@ -4007,17 +4007,17 @@ fn test_mixer_mute_errno_and_addressing() {
 # mutant. The paths that need a kernel to answer are pinned in
 # tests/tcyr/vani_fake_kernel.tcyr; the agnos arms in tests/agnos/.
 
-# R2-04: enable() runs sakshi's clock init up front (or refuses and
-# leaves sakshi alone).
-fn test_observability_enable_primes_clock() {
+# R2-04: enable() answers for the clock the real sakshi has in force
+# (1.3.2: through the public sakshi_clock_init). That it sets the clock up
+# before any error, and both answers on any host, are pinned with a
+# scripted sakshi_clock_init in tests/tcyr/vani_fake_kernel.tcyr.
+fn test_observability_enable_follows_sakshi_clock() {
     vani_observability_disable();
-    _sk_clock_init_done = 0;
-    var er = vani_observability_enable();
-    if (er == 0) {
-        assert_eq(_sk_clock_init_done, 1, "enable() initialised sakshi's clock before any error");
-    } else {
-        assert_eq(_sk_clock_init_done, 0, "a refused enable() left sakshi's clock alone");
-    }
+    var want = 0;
+    #ifdef CYRIUS_ARCH_X86
+    if (sakshi_clock_init() == SK_CLOCK_REFERENCE) { want = 0 - 1; }
+    #endif
+    assert_eq(vani_observability_enable(), want, "enable(): -1 only on x86 on the reference clock");
     vani_observability_disable();
     return 0;
 }
@@ -4439,7 +4439,7 @@ fn main() {
     test_mixer_mute_errno_and_addressing();
 
     test_group("1.3.1 repair review gaps");
-    test_observability_enable_primes_clock();
+    test_observability_enable_follows_sakshi_clock();
     test_err_and_wrap_survive_refused_alloc();
     test_open_path_alloc_guards();
     test_status_errno_and_state_mapping();

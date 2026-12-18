@@ -13,7 +13,9 @@
 # library; this is not one. See its 1.3.1 addendum.)
 #
 # Added at 1.3.1, when the repair review mutation-tested the sweep's
-# fixes and found these paths reachable by no test.
+# fixes and found these paths reachable by no test. Since 1.3.2 it also
+# redefines sakshi's public `sakshi_clock_init`, so both of its answers
+# reach vani_observability_enable on any host.
 
 include "src/lib.cyr"
 include "lib/assert.cyr"
@@ -872,6 +874,46 @@ fn test_fk_open_errno_and_alloc_failure() {
     return 0;
 }
 
+# ================================================================
+# Observability: sakshi's clock (1.3.2)
+# ================================================================
+# enable() calls the public sakshi_clock_init() up front and follows its
+# answer. Through 1.3.1 it called two sakshi privates instead, which
+# never reach this override, so the call counts below read 0.
+
+var _fk_clock = 0;            # what the next sakshi_clock_init answers
+var _fk_clock_calls = 0;
+
+fn sakshi_clock_init(): i64 {
+    _fk_clock_calls = _fk_clock_calls + 1;
+    return _fk_clock;
+}
+
+fn test_fk_observability_follows_sakshi_clock() {
+    vani_observability_disable();
+    _fk_clock_calls = 0;
+    _fk_clock = SK_CLOCK_COUNTER;
+    assert_eq(vani_observability_enable(), 0, "the counter in force: enabled");
+    assert_eq(_fk_clock_calls, 1, "the clock is set up in enable, before any error");
+    var on: bool = vani_observability_is_enabled();
+    assert(on, "and the flag is set");
+    vani_observability_disable();
+    _fk_clock = SK_CLOCK_REFERENCE;
+    var er = vani_observability_enable();
+    assert_eq(_fk_clock_calls, 2, "asked again on every enable");
+    var on2: bool = vani_observability_is_enabled();
+    #ifdef CYRIUS_ARCH_X86
+    assert_eq(er, 0 - 1, "x86 on the reference clock: refused");
+    assert(!on2, "and it stays off");
+    #endif
+    #ifndef CYRIUS_ARCH_X86
+    assert_eq(er, 0, "not x86: the reference clock refuses nothing");
+    assert(on2, "and it is on");
+    #endif
+    vani_observability_disable();
+    return 0;
+}
+
 fn main() {
     alloc_init();
     _fk_script = alloc(64);
@@ -896,6 +938,8 @@ fn main() {
     test_fk_mixer_unplug_every_site();
     test_group("fake kernel: opens");
     test_fk_open_errno_and_alloc_failure();
+    test_group("fake kernel: observability clock");
+    test_fk_observability_follows_sakshi_clock();
     var failed = assert_summary();
     if (failed > 0) { return 1; }
     return 0;
