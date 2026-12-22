@@ -4061,6 +4061,43 @@ fn test_open_path_alloc_guards() {
     return 0;
 }
 
+# 1.3.3: the VaniFormat record's own allocation. Through 1.3.2
+# vani_format_new stored through the refused 0 (SIGSEGV), and so did
+# vani_format_negotiate, vani_format_default and vani_format_cd.
+fn test_format_alloc_refused() {
+    var pref = vani_format_default();
+    var hwp[608];
+    _hwp_init_any(&hwp);
+    var keep = ALLOC_MAX;
+    ALLOC_MAX = 0;
+    var f = vani_format_new(48000, 2, 16, SND_PCM_FORMAT_S16_LE);
+    var fd = vani_format_default();
+    var fc = vani_format_cd();
+    var t, e = _vani_negotiate_pick(&hwp, pref);
+    ALLOC_MAX = keep;
+    assert_eq(f, 0, "vani_format_new: 0, not a store through 0");
+    assert_eq(fd, 0, "vani_format_default: 0");
+    assert_eq(fc, 0, "vani_format_cd: 0");
+    assert_eq(is_ok(t), 0, "negotiate's pick: Err, never Ok(0)");
+    assert_eq(vani_err_code(e), VANI_ERR_HW_PARAMS, "HW_PARAMS");
+    assert_streq(vani_err_detail(e), "format record alloc failed", "naming the allocation");
+    return 0;
+}
+
+# 0 is then an answer vani hands out, so the readers and the frame math
+# take it (as the ring's do since 1.3.1) and answer "no such format".
+fn test_format_readers_take_null() {
+    assert_eq(vani_format_rate(0), 0, "rate(0): 0");
+    assert_eq(vani_format_channels(0), 0, "channels(0): 0");
+    assert_eq(vani_format_bit_depth(0), 0, "bit_depth(0): 0");
+    assert_eq(vani_format_alsa(0), 0 - 1, "alsa(0): -1 — 0 is S8");
+    assert_eq(vani_bytes_per_frame(0), 0, "bytes_per_frame(0): 0");
+    assert_eq(vani_frames_to_bytes(0, 480), 0, "frames_to_bytes(0, n): 0");
+    assert_eq(vani_bytes_to_frames(0, 1920), 0, "bytes_to_frames(0, n): 0, no division by 0");
+    assert_eq(vani_ms_to_frames(0, 10), 0, "ms_to_frames(0, ms): 0");
+    return 0;
+}
+
 # R1-02 / #12: STATUS keeps its errno at the raw read; the pure mapping
 # is pinned row by row.
 fn test_status_errno_and_state_mapping() {
@@ -4442,6 +4479,8 @@ fn main() {
     test_observability_enable_follows_sakshi_clock();
     test_err_and_wrap_survive_refused_alloc();
     test_open_path_alloc_guards();
+    test_format_alloc_refused();
+    test_format_readers_take_null();
     test_status_errno_and_state_mapping();
     test_failed_open_errno_and_no_allocation();
     test_mixer_close_on_fd_zero();

@@ -707,6 +707,23 @@ fn test_fk_negotiate_walk() {
     return 0;
 }
 
+# 1.3.3: the device answers, the VaniFormat cannot be allocated.
+fn test_fk_negotiate_alloc_refused() {
+    _fk_reset();
+    var d = _fk_dev(VANI_PLAYBACK);
+    var pref = vani_format_default();
+    var keep = ALLOC_MAX;
+    ALLOC_MAX = 0;
+    var t, e = vani_format_negotiate(d, pref);
+    ALLOC_MAX = keep;
+    assert_eq(is_ok(t), 0, "no room for the format record: Err, not a crash");
+    assert_eq(vani_err_code(e), VANI_ERR_HW_PARAMS, "HW_PARAMS");
+    assert_streq(vani_err_detail(e), "format record alloc failed", "naming the allocation");
+    var t2, f2 = vani_format_negotiate(d, pref);
+    assert_eq(is_ok(t2), 1, "and the device negotiates once memory is back");
+    return 0;
+}
+
 # ================================================================
 # Mixer value paths
 # ================================================================
@@ -932,6 +949,7 @@ fn main() {
     test_group("fake kernel: refine + negotiate");
     test_fk_is_supported_asks_exact_format();
     test_fk_negotiate_walk();
+    test_fk_negotiate_alloc_refused();
     test_group("fake kernel: mixer");
     test_fk_mixer_volume_end_to_end();
     test_fk_mixer_mute_end_to_end();
