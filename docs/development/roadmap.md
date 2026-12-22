@@ -72,7 +72,8 @@ because each changes a default or adds API, which ADR 0002 places in a minor:
       Result-returning fns declared `: i64`. Annotation-only and byte-identical,
       but with `: Result` declared the compiler stops catching a body that
       returns a raw value at a two-value bind — decide whether that trade is
-      worth `cyrius header` support.
+      worth `cyrius header` support. Re-checked on cyrius 6.8.0 at 1.3.3: both
+      halves still hold.
 
 The 1.3.0 section closed at 1.3.0 (nine `: bool` predicates, two mixer
 if-expressions, the bundles' toolchain floor raised — see CHANGELOG [1.3.0]).
