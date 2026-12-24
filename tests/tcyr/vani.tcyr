@@ -4016,8 +4016,14 @@ fn test_observability_enable_follows_sakshi_clock() {
     var want = 0;
     #ifdef CYRIUS_ARCH_X86
     if (sakshi_clock_init() == SK_CLOCK_REFERENCE) { want = 0 - 1; }
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    if (sakshi_clock_init() == SK_CLOCK_REFERENCE) { want = 0 - 1; }
+    #else
+    # aarch64: 0 on either clock.
     #endif
-    assert_eq(vani_observability_enable(), want, "enable(): -1 only on x86 on the reference clock");
+    #endif
+    assert_eq(vani_observability_enable(), want, "enable(): -1 only on x86 and riscv64, on the reference clock");
     vani_observability_disable();
     return 0;
 }

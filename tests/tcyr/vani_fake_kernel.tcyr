@@ -919,13 +919,18 @@ fn test_fk_observability_follows_sakshi_clock() {
     var er = vani_observability_enable();
     assert_eq(_fk_clock_calls, 2, "asked again on every enable");
     var on2: bool = vani_observability_is_enabled();
+    # riscv64 joined x86 at 1.3.4; it took the last arm before.
     #ifdef CYRIUS_ARCH_X86
     assert_eq(er, 0 - 1, "x86 on the reference clock: refused");
     assert(!on2, "and it stays off");
-    #endif
-    #ifndef CYRIUS_ARCH_X86
-    assert_eq(er, 0, "not x86: the reference clock refuses nothing");
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    assert_eq(er, 0 - 1, "riscv64 on the reference clock: refused");
+    assert(!on2, "and it stays off");
+    #else
+    assert_eq(er, 0, "aarch64: the reference clock refuses nothing");
     assert(on2, "and it is on");
+    #endif
     #endif
     vani_observability_disable();
     return 0;
