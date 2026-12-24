@@ -25,9 +25,9 @@ end of this file runs before every minor.
 **How a change reaches its users.** vani is part of the Cyrius standard
 library. A program that takes it from there (vansh does) gets a new vani only
 when a cyrius release bundles it, and a `[deps.vani]` tag beside the bundled
-copy is ignored. The bundled copy is 1.3.2 in cyrius 6.7.24 and 6.8.0; vani
-1.3.3 (2026-12-22) is in no cyrius release yet. Both items under "Start here"
-are for vansh, so ask for a cyrius release when they ship.
+copy is ignored. The bundled copy is 1.3.2 in cyrius 6.7.24 and 6.8.0, and
+1.3.3 in 6.8.1; vani 1.3.4 (2026-12-23) is in no cyrius release yet. Both items
+under "Start here" are for vansh, so ask for a cyrius release when they ship.
 
 **Microphones and sound.** The suites use pretend kernels and open no device.
 Programs that open a capture device or play sound are run by the maintainer,
@@ -178,6 +178,14 @@ says "not tried" for USB until somebody has.
   each preset. The useful result is "0 XRUNs at N % load for M minutes", which
   a consumer can compare against. It was left out of the 0.9.0 sweep because
   repeatable CPU load takes more setup than a release gate allows.
+
+### 6. A riscv64 step in CI
+
+- [ ] Waits for the first cyrius release that has `cycc_riscv64`, a build flag
+  for it, and sakshi 2.7.3 or later (planned for 6.8.2). Then run `vani.tcyr`
+  and `vani_fake_kernel.tcyr` under qemu-riscv64, beside the aarch64 step, and
+  build the programs. Until then CI compiles none of vani's riscv64 lines:
+  1.3.4's were tested by hand, under qemu and on an Orange Pi RV2.
 
 ## Looked at and not worth it
 
