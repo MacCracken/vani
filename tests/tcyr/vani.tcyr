@@ -2754,17 +2754,31 @@ fn _test_mkfifo(path) {
 
 # Raise SIGALRM after `secs` seconds; 0 cancels. Its default action ends
 # the process, so a regression to a sleeping open fails the suite rather
-# than hanging it. alarm(2) is x86_64 #37; aarch64 has no alarm(2), so
-# setitimer(ITIMER_REAL) #103 with it_value.tv_sec = secs.
+# than hanging it. alarm(2) is x86_64 #37; aarch64 and riscv64 have no
+# alarm(2), so setitimer(ITIMER_REAL) #103 with it_value.tv_sec = secs.
+# 1103 is how cyrius spells riscv64's own 103: a bare number is x86_64's.
 fn _test_watchdog(secs) {
-    #ifdef CYRIUS_ARCH_AARCH64
+    #ifdef CYRIUS_ARCH_X86
+    return syscall(37, secs);
+    #else
     var itv[32];
     memset(&itv, 0, 32);
     store64(&itv + 16, secs);
-    return syscall(103, 0, &itv, 0);
+    #ifdef CYRIUS_ARCH_RISCV64
+    return syscall(1103, 0, &itv, 0);
     #else
-    return syscall(37, secs);
+    return syscall(103, 0, &itv, 0);
     #endif
+    #endif
+}
+
+# A call the kernel does not have answers -ENOSYS and arms nothing, and
+# the tests behind the watchdog pass all the same: riscv64 took x86_64's
+# alarm through 1.3.3.
+fn test_watchdog_arms() {
+    assert(_test_watchdog(10) >= 0, "the watchdog arms");
+    assert(_test_watchdog(0) >= 0, "and cancels");
+    return 0;
 }
 
 # The fcntl commands vani defines itself and the stdlib open flags,
@@ -4428,6 +4442,7 @@ fn main() {
 
     test_group("busy PCM open");
     test_open_flag_literals();
+    test_watchdog_arms();
     test_open_pcm_fails_at_once_when_busy();
     test_open_pcm_returns_blocking_fd();
     test_ctl_open_is_cloexec();

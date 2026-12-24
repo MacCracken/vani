@@ -67,15 +67,20 @@ fn _check(ok, what) {
 }
 
 # SIGALRM after `secs` s, 0 cancels (same as the CPU suite's watchdog).
-# alarm(2) is x86_64 #37; aarch64 has only setitimer(ITIMER_REAL) #103.
+# alarm(2) is x86_64 #37; aarch64 and riscv64 have only
+# setitimer(ITIMER_REAL) #103, written 1103 for riscv64 in cyrius.
 fn _watchdog(secs) {
-    #ifdef CYRIUS_ARCH_AARCH64
+    #ifdef CYRIUS_ARCH_X86
+    return syscall(37, secs);
+    #else
     var itv[32];
     memset(&itv, 0, 32);
     store64(&itv + 16, secs);
-    return syscall(103, 0, &itv, 0);
+    #ifdef CYRIUS_ARCH_RISCV64
+    return syscall(1103, 0, &itv, 0);
     #else
-    return syscall(37, secs);
+    return syscall(103, 0, &itv, 0);
+    #endif
     #endif
 }
 
