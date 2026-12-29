@@ -125,7 +125,8 @@ cyrius distlib && cyrius distlib core             # → dist/vani.cyr, dist/vani
 
 The toolchain version is pinned by `cyrius = "X.Y.Z"` in `cyrius.cyml`
 and nowhere else; CI and the release workflow both read it from there.
-Targets built and gated: `x86_64-linux`, `aarch64-linux`, `agnos`.
+Targets built and gated: `x86_64-linux`, `aarch64-linux`, `riscv64-linux`
+(since 1.3.5), `agnos`.
 Windows/PE is explicitly **not** supported — see
 [ADR 0003](docs/adr/0003-no-windows-pe-target.md).
 

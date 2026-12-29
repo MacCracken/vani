@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.5] — 2026-12-29
+
+CI tests vani on riscv64, and the pin moves to cyrius 6.8.6. **Patch** — both bundles are 1.3.4's but for
+their version line, so no program changes with this release. Both keep their toolchain floors, full
+≥ 6.7.19 and core ≥ 6.7.3.
+
+### Changed
+
+- **Toolchain pin `6.8.1` → `6.8.6`.** No source change was needed for the move. `lib/` re-vendored and
+  `cyrius.lock` regenerated from an empty `lib/`: 48 → **50** leaves (`overflow` and `utf16` are new),
+  36 of the 48 hashes move, `cyrius deps --verify` 50 / 0. Folded leaves: sakshi 2.7.2 → **2.7.3**,
+  patra 1.17.6 → **1.17.8**, yukti still 2.5.3.
+- **The full bundle builds for riscv64 on the pin** (`cyrius build --riscv64`). It needs sakshi 2.7.3,
+  which cyrius has since 6.8.2, as it has the riscv64 compiler. On 1.3.4's pin only the core bundle built
+  there.
+
+### Tests
+
+- **riscv64 in CI**, beside aarch64: `vani.tcyr` and `vani_fake_kernel.tcyr` run under qemu-riscv64, and
+  every program is built for riscv64, where any warning fails the step. Through 1.3.4 that was done by
+  hand.
+
+### Verified
+
+- **1,312** assertions in `vani.tcyr` and **121** in `vani_fake_kernel.tcyr`, each on x86_64, under
+  qemu-aarch64 and under qemu-riscv64; **1,303** under `qemu-x86_64 -cpu qemu64` (no invariant TSC);
+  **85** in the agnos model; **4** in `vani_raw_include.tcyr`, on x86_64 and riscv64. The counts are
+  1.3.4's.
+- All 10 programs build without a warning on x86_64, aarch64 and riscv64. A program over each bundle
+  also builds without one for agnos, Windows and both macOS targets.
+- DCE smoke: x86_64 **29,192 B** and agnos **29,168 B**, as at 1.3.4; aarch64 **66,056 B** (was
+  721,416 B) and riscv64 **25,096 B**. The aarch64 drop is the toolchain's: since cyrius 6.8.4 dead code
+  leaves the file there too.
+- From 6.8.6 `cyrius build` leaves dead code out by default, so a program over vani needs no
+  `CYRIUS_DCE=1` for these sizes.
+
+### Notes
+
+- No audit doc and no CVE sweep, like 1.3.2 to 1.3.4: the window stays open from 2026-12-06 for the next
+  minor's P(-1). No sound device was opened, and nothing was run on hardware for this release.
+
 ## [1.3.4] — 2026-12-23
 
 `vani_observability_enable` gives riscv64 the answer x86 gets, and the pin moves to cyrius 6.8.1.
