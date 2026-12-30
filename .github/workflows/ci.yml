@@ -136,7 +136,7 @@ jobs:
         # The core snapshot (docs/api-surface.core.snapshot, 25 symbols)
         # is deliberately NOT gated here: it is derived from src/alsa.cyr
         # alone and `--scope=project` walks the whole tree, so it reports
-        # 109 against a 25-symbol baseline. The distlib drift gate below
+        # 118 against a 25-symbol baseline. The distlib drift gate below
         # already catches any change to the core bundle's contents.
         run: cyrius_api_surface --scope=project
 

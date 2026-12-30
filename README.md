@@ -7,9 +7,11 @@
 - **PCM playback** — write audio samples to sound hardware via ALSA ioctls
 - **PCM capture** — read audio samples from microphones / line-in
 - **Format negotiation** — sample rate, channel count, bit depth, AlsaFormat
+  (packed 24-bit samples, `S24_3LE`, since 1.3.6)
 - **Ring buffer** — pow-of-two byte ring for jitter resilience
 - **XRUN recovery** — re-prepare and retry on underrun / overrun
-- **Mixer control** — `/dev/snd/controlC{N}` volume + mute
+- **Mixer control** — `/dev/snd/controlC{N}` volume + mute, by name or by an
+  entry of the card's listing
 - **Multi-device** — onboard, USB, HDMI output selection (via yukti)
 - **Non-blocking sink** — `audio_write_nb` / `audio_avail` for cooperative
   multi-process mixing (agnos; Linux delegates to the blocking write)
@@ -82,7 +84,7 @@ below the yukti descriptor. The distinction is what has actually been
 | Device | Interface | Status |
 |--------|-----------|--------|
 | Onboard analog (HDA / ALC897) | ALSA PCM | **Verified, audible** — cyrius-doom, 2026-06-29 |
-| HDMI audio | ALSA HDMI | Enumerated by `vani_devices`; never round-tripped |
+| HDMI audio | ALSA HDMI | **Heard** — vansh 0.2.0, 2026-12-22; not yet run with this repository's own programs |
 | USB audio interface | ALSA USB-audio | Not yet tested — no hardware access |
 | 3.5mm jack (RPi4) | ALSA BCM2835 | Not yet tested |
 | Bluetooth audio | — | Out of scope; needs a BT stack above vani |
@@ -101,6 +103,7 @@ Live — these call vani today:
 | **dhvani** | full | AGNOS audio engine. Bridges its f64 buffers to vani's interleaved PCM — the deepest `vani_*` exerciser and the consumer that validates the full frozen surface. |
 | **cyrius-doom** | core | Game audio. 24 `audio_*` symbols, the deepest core exerciser. First consumer confirmed **audible on real hardware**. |
 | **jalwa** | core (via dhvani) | Music player. Reaches the `audio_*` shim through dhvani's bundle rather than depending on vani directly. |
+| **vansh** | full | The voice shell. The first that records from a microphone, and the first that uses the mixer calls. |
 | **mishran** | core | AGNOS software mixer / routing daemon. Fans many per-app streams into one vani sink. |
 | **cyrius-polyomino** | core | Game SFX. |
 | **cyrius-bb** | core | Game SFX. |

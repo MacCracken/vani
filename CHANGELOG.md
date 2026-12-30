@@ -7,6 +7,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.6] — 2026-12-30
+
+Three-byte 24-bit samples, mixer controls that share a name, and the period and buffer that a device
+really runs with. The pin moves to cyrius 6.8.7. **Patch** — nine public fns are new, none is removed or
+changed (API snapshots 109 → **118** full, 25 core). A program that uses none of them does what it did,
+but for one case: on a device that has only packed 24-bit samples `vani_format_negotiate` answers a format
+now, where it answered an error. Both bundles keep their toolchain floors, full ≥ 6.7.19 and core ≥ 6.7.3.
+
+### Added
+
+- **`SND_PCM_FORMAT_S24_3LE` (32): 24-bit samples in 3 bytes.** The kernel offers the packed samples of
+  a USB sound device in this format and in no other. vani did not know it, so `vani_format_negotiate`
+  answered `VANI_ERR_FORMAT_UNSUPPORTED` for a microphone that has only that. It is negotiated,
+  configured, played and recorded now, through `vani_play` / `vani_record` and through a ring.
+  - A frame takes 3 bytes a channel, and a buffer holds exactly what the device sends. vani converts
+    nothing. Use `vani_bytes_per_frame(fmt)` and never `bit_depth / 8` or the bit depth alone:
+    `S24_LE` is 24 bits too, in 4 bytes.
+  - `vani_format_negotiate` takes it when it is asked for, or when the device offers nothing else that
+    vani knows. A device with `S16_LE` and `S24_3LE` still answers `S16_LE` when the preferred format is
+    neither, so no device gets another format than it got.
+  - `vani_alsa_for(24, 1)`, `audio_set_params` and the other calls that take a bit depth still mean
+    `S24_LE`. For the packed format use `vani_format_new(rate, channels, 24, SND_PCM_FORMAT_S24_3LE)`
+    or `audio_set_params_fmt`. agnos refuses it: its kernel cannot name it.
+- **Mixer controls by their entry in the listing.** `vani_mixer_get_volume_at(m, list, i)`,
+  `vani_mixer_set_volume_at(m, list, i, percent)`, `vani_mixer_get_mute_at(m, list, i)` and
+  `vani_mixer_set_mute_at(m, list, i, muted)`. The calls that take a name reach only the first control
+  of that name, so a card's second recorder and the switches of the HDMI outputs after the first could
+  not be read or set. The new ones take the listing of `vani_mixer_list_elements` and a position in it,
+  and reach exactly that control, by the kernel's own number for it. The answers are those of the calls
+  by name; a position outside the listing is `VANI_ERR_MIXER_ELEM`. The calls by name are as they were.
+- **`vani_mixer_list_iface(list, i)`, `vani_mixer_list_device(list, i)`, `vani_mixer_list_index(list, i)`**
+  tell two entries of one name apart. Each answers -1 for a position outside the listing.
+- **`vani_period_frames(d)` and `vani_buffer_frames(d)`**: the period and the buffer the kernel settled,
+  in frames, from its answer to the last configure. They are the numbers of
+  `/proc/asound/card*/pcm*/sub*/hw_params`. 0 while the device is not configured, and on agnos.
+  `vani_configure` asks for no sizes, and the kernel then takes the smallest period: 32 frames
+  (0.67 ms, about 1,500 wake-ups a second) on an analog HDA card in 48 kHz stereo. Read what you got, and
+  use `vani_configure_buffered` or a preset if it is not what you want. What `vani_configure` asks for has
+  not changed.
+
+### Changed
+
+- **The size of a sample follows the format, not the number of bits.** The raw handle keeps the
+  configured format, and `vani_bytes_per_sample` and the raw layer answer from one table; they had one
+  each. The raw handle takes 56 bytes, it was 32: get one from `audio_open_*`, never build one by hand.
+- **Toolchain pin `6.8.6` → `6.8.7`.** No source change was needed for the move. `lib/` re-vendored and
+  `cyrius.lock` regenerated from an empty `lib/`: 50 leaves as before, 12 hashes move, `cyrius deps --verify`
+  50 / 0. Folded leaves: sakshi 2.7.3 → **2.7.4**, yukti 2.5.3 → **2.5.4**, patra 1.17.8 → **1.17.9**.
+- **`programs/mixer_test`** reads every volume and every switch through its own entry, so controls that
+  share a name each show their own value, and takes the card as an argument.
+- **`programs/probe`** takes a card, a device and `c` for capture, configures what negotiation picks, and
+  compares the two new getters with `/proc/asound`: it fails when they differ. **`programs/caps`** knows
+  the new format's name.
+
+### Tests
+
+- `vani_fake_kernel.tcyr`, 141 new rows: a card that offers `S24_3LE` and nothing else, for capture
+  and for playback, with rings that wrap in the middle of a frame; a card with seven controls, five of them
+  under two names; and the sizes, which the pretend kernel settles by the real one's rule. It works out the
+  bytes of a frame from the kernel's own table, not from vani's.
+- `vani.tcyr`, 39 new rows, and the agnos model, 7. The tests build a raw handle with the library's own
+  constructor now, where 17 of them wrote its fields by hand.
+- The rows that show a change are red on the source before it: 15 in `vani.tcyr` and 33 on the pretend
+  kernel for the samples; for the mixer calls with the call by name standing in for the call by entry; 17
+  for the sizes with getters that answer 0. The others hold what must not change, among them the bytes
+  that a call by name sends to the kernel. 19 mutants, each killed.
+
+### Verified
+
+- **1,351** assertions in `vani.tcyr` (was 1,312) and **262** in `vani_fake_kernel.tcyr` (was 121), each on
+  x86_64, under qemu-aarch64 and under qemu-riscv64; **1,342** under `qemu-x86_64 -cpu qemu64` (no
+  invariant TSC); **92** in the agnos model (was 85); **4** in `vani_raw_include.tcyr`.
+- `cyrius lint` 0 warnings / 0 untracked deferrals, `cyrius fmt --check` clean, `cyrius vet` clean. All 10
+  programs build without a warning on x86_64, aarch64 and riscv64, `smoke` and `vanitone` on agnos. A
+  program over each bundle also builds without one for Windows, both macOS targets and cx.
+- The floors were measured on both sides: the core bundle builds with 6.7.3 and not with 6.7.2, the full
+  one with 6.7.19 and not with 6.7.18.
+- DCE smoke: x86_64 29,192 → **21,000 B** and agnos 29,168 → **20,976 B**, which is the toolchain: 1.3.5's
+  source gives the same sizes on 6.8.7. aarch64 **66,056 B** and riscv64 **25,096 B**, as at 1.3.5.
+- The 16 benches against 1.3.5 on the same pin, the least of three alternated rounds each: within 2 ns
+  of each other but for `ring_peek_1920b`, 153 and 143 ns.
+
+### Notes
+
+- **Not run on hardware, and no sound device was opened.** What only a real card can show: that a USB
+  device with packed samples plays and records, that the second HDMI output's switch is read, and that
+  the getters agree with `/proc/asound`. The commands are in the roadmap under "Hardware runs".
+- New calls in a patch: ADR 0002 said "minor for additions". Additions ship in a patch now, and the ADR
+  has a note that says so. Removing or changing a call still takes a major.
+- No audit doc and no CVE sweep, like 1.3.2 to 1.3.5: the window stays open from 2026-12-06 for the next
+  minor's P(-1).
+
 ## [1.3.5] — 2026-12-29
 
 CI tests vani on riscv64, and the pin moves to cyrius 6.8.6. **Patch** — both bundles are 1.3.4's but for

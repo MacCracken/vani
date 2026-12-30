@@ -200,7 +200,7 @@ drift-gated in CI (bundles *and* their `.deps` sidecars):
 
 | Profile | File | Contents | Symbols |
 |---------|------|----------|---------|
-| full | `dist/vani.cyr` | all eight modules — the whole `vani_*` surface | 109 |
+| full | `dist/vani.cyr` | all eight modules — the whole `vani_*` surface | 118 |
 | core | `dist/vani-core.cyr` | `src/alsa.cyr` alone — the raw `audio_*` PCM shim | 25 |
 
 The core profile exists because `src/alsa.cyr` is **self-contained by

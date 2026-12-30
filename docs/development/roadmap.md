@@ -18,17 +18,17 @@ cyrius distlib && cyrius distlib core          # both bundles, no diff left
 
 **Rules a change must meet.** `CLAUDE.md` has them all. The two that shape
 this list: the public surface is frozen at 1.0 ([ADR
-0002](../adr/0002-freeze-full-vani-surface-at-1.0.md)), so new calls are added
-in a minor and none is changed or removed; and the hardening checklist at the
-end of this file runs before every minor.
+0002](../adr/0002-freeze-full-vani-surface-at-1.0.md)), so a call may be added,
+in a patch too (since 1.3.6), and none is changed or removed; and the hardening
+checklist at the end of this file runs before every minor.
 
 **How a change reaches its users.** vani is part of the Cyrius standard
 library. A program that takes it from there (vansh does) gets a new vani only
 when a cyrius release bundles it, and a `[deps.vani]` tag beside the bundled
-copy is ignored. The bundled copy is 1.3.3 in cyrius 6.8.1 and 1.3.4 in 6.8.2
-to 6.8.6; vani 1.3.5 (2026-12-29) has 1.3.4's code and is in no cyrius release
-yet. Both items under "Start here" are for vansh, so ask for a cyrius release
-when they ship.
+copy is ignored. The bundled copy is 1.3.4 in cyrius 6.8.2 to 6.8.6 and 1.3.5
+in 6.8.7; vani 1.3.6 (2026-12-30) is in no cyrius release yet. Its three-byte
+samples, its mixer calls by entry and its two getters are for vansh, so ask for
+a cyrius release that bundles it.
 
 **Microphones and sound.** The suites use pretend kernels and open no device.
 Programs that open a capture device or play sound are run by the maintainer,
@@ -36,96 +36,29 @@ at the machine.
 
 ## Start here
 
-Both are what a USB microphone can need, and vansh is the consumer. Its
-roadmap starts with a first session with such a microphone, and that shows
-which of the two is needed first. Without a result from it, keep this order.
-
-### 1. Three-byte 24-bit samples (`S24_3LE`)
-
-- [ ] **Wrong today.** The kernel offers a USB device's three-byte samples as
-  `S24_3LE` (format number 32) and as nothing else
-  ([sound/usb/format.c](https://raw.githubusercontent.com/torvalds/linux/master/sound/usb/format.c)).
-  vani does not know that format. On a device that offers nothing else,
-  `vani_format_negotiate` answers `VANI_ERR_FORMAT_UNSUPPORTED`.
-- **Approach.** Add the format: 24 bits of signal in 3 bytes. In the raw layer
-  24 bits means `S24_LE`, which takes 4 bytes, and the raw handle remembers
-  only the bit depth. So the size of a sample has to follow the format, not
-  the number of bits. In `_negotiate_format_pick` place it after S32 and S24,
-  so that devices that work today get the format they got before. Do not
-  convert silently: leave that to the consumer, or offer one small function
-  that unpacks a buffer.
-- **First step.** Let the raw handle keep the format, add a function in
-  `src/alsa.cyr` that gives the storage bytes for a format, and use it where
-  `_alsa_phys_bytes_for_bits` decides a frame's size today:
-  `audio_write_bytes` and `_vani_device_kernel_bpf` (`src/device.cyr`). The
-  second one matters most: it would take the new format for four bytes, and
-  every ring transfer would be refused.
-- **Also touch:** `_alsa_bits_for_format`, `vani_bytes_per_sample`
-  (`src/format.cyr`), the comment in `_negotiate_format_pick`, the format
-  names in `programs/caps.cyr`, and the API-surface snapshots.
-  `test_negotiate_format_pick_gate_and_ladder` in `tests/tcyr/vani.tcyr` uses
-  format 32 as one vani cannot set, so give it another number. On agnos
-  `_audio_agnos_fmt_word` refuses the format already, since it is not the
-  default for 24 bits: add a row to `tests/agnos/vani_agnos_model.tcyr`.
-  `_vani_period_grain` is right as it is.
-- **Tried.** Through 1.3.0 negotiation could return this format with a bit
-  depth of 0, and `vani_configure` then refused it. 1.3.1 left it out.
-- **Done when** a pretend card in `tests/tcyr/vani_fake_kernel.tcyr` that
-  offers only this format is negotiated, configured, and read through
-  `vani_record` and a ring with 3 bytes per sample; the formats picked for all
-  existing pretend cards are unchanged; and both bundles build.
-
-### 2. Reach a mixer control by its number
-
-- [ ] **Wrong today.** The four value calls (`vani_mixer_get_volume`,
-  `_set_volume`, `_get_mute`, `_set_mute`) take a name, and a name reaches
-  only the first MIXER control that has it. A card's second recorder and the
-  switches of HDMI outputs after the first have the same name as the first, so
-  nobody can read or set them. Because of this vansh looks at the mixer of
-  device 0 only. (R1-57 of the 1.3.1 audit.)
-- **Approach.** Add calls that take an entry of the listing. The kernel
-  accepts a control's number (numid) alone, so nothing has to be guessed. Also
-  hand out an entry's interface, device and index, so that a caller can tell
-  two controls of one name apart. USB cards gain too: their names start with
-  the part's own name, "Mic Capture Switch"
-  ([sound/usb/mixer.c](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/sound/usb/mixer.c)),
-  so a caller has to go through the listing anyway.
-- **First step.** Split `vani_mixer_get_mute` and `vani_mixer_set_mute` after
-  the lookup, so that the name call and the new call share the rest. Then do
-  the same for the volume pair. `vani_mixer_list_id_at` already gives the
-  64-byte id, and `_vani_mixer_list_addressable` says which entries a name
-  reaches.
-- **Done when**, on the pretend kernel, two controls with one name are set
-  separately; the maintainer has read the switch of the second HDMI output on
-  the development machine; and the comments that call this a roadmap item
-  (`src/mixer.cyr`, `docs/architecture/overview.md`) say what is there. vansh
-  can then drop its "device 0 only" rule.
-
-## After that
-
-### 3. Report the period and buffer, then choose a better default
+### 1. A better default for period and buffer
 
 - [ ] **Wrong today.** With period and buffer left open, the kernel settles
   them by a fixed rule: the smallest period, then the largest buffer. On the
   development machine's analog card that is a 32-frame period (0.67 ms), about
-  1,500 wake-ups a second. A caller cannot see what it got. vansh works around
-  it by asking for 512 and 16,384 frames. (R1-13.)
-- **Approach.** First the reading, because it only adds calls and shows the
-  problem. The values are in the structure the kernel fills. Then a default
-  for `vani_configure` that limits both. A floor on the period alone is not
-  enough, since the buffer still grows to 480 × 32 frames, which take 320 ms
-  to drain. The default is a change of behaviour, so measure it on hardware
-  first.
-- **First step.** Keep the period and the buffer from the `HW_PARAMS` answer
-  in the device handle, and add two getters.
-- **Done when** the getters agree with
-  `/proc/asound/card*/pcm*/sub*/hw_params` for playback and capture on the
-  development machine, and `vani_configure` with nothing asked for no longer
-  gives a period under a stated length.
+  1,500 wake-ups a second. A caller can read what it got since 1.3.6
+  (`vani_period_frames`, `vani_buffer_frames`), but it still gets it. vansh asks
+  for 512 and 16,384 frames instead. (R1-13.)
+- **Approach.** A default for `vani_configure` that limits both. A floor on the
+  period alone is not enough, since the buffer still grows to 480 × 32 frames,
+  which take 320 ms to drain.
+- **Waits for** a measurement at the machine, and then for the maintainer's
+  word: the default changes what a program does that asks for nothing. An agent
+  can neither open the device nor decide it.
+- **First step.** The maintainer runs `probe` as it stands in "Hardware runs"
+  below. Its "sizes" line is the present default of that card.
+- **Done when** `vani_configure` with nothing asked for no longer gives a period
+  under a stated length, measured on the analog card and on HDMI, and the
+  comments on `vani_configure` and `audio_set_params_fmt` say what it asks for.
 
 ## Waiting
 
-### 4. Hardware runs
+### 2. Hardware runs
 
 Waits for the maintainer at the machine. The nodes under `/dev/snd` belong to
 `root:audio`, so a run needs a desktop session at the seat, or an access rule
@@ -142,8 +75,22 @@ must not open a capture device, even with access.
 | Any, S24_LE and the other formats | Both | | | Not tried |
 | USB | Both | | | Not tried |
 
-Still to run, and each adds or changes a row:
+Still to run, and each adds or changes a row. Build a program first:
+`cyrius build programs/probe.cyr build/vani_probe`.
 
+- [ ] **The sizes that 1.3.6 reports**, against the kernel's own numbers:
+  `./build/vani_probe 1 0` and `./build/vani_probe 1 0 c` (analog, playback and
+  capture), `./build/vani_probe 0 3` (HDMI). Silent; `c` opens the microphone and
+  reads no sample. It prints the getters beside
+  `/proc/asound/card*/pcm*/sub0/hw_params`, passes when they are the same and
+  fails when they differ. If it says "NOT compared", another subdevice was used.
+- [ ] **The switch of the second HDMI output**: `./build/vani_mixer_test 0`
+  (`programs/mixer_test.cyr`). It only reads. The line
+  "IEC958 Playback Switch,1" must show that switch's own state; compare with
+  `amixer -c 0 contents`.
+- [ ] **A USB device with packed 24-bit samples** (`S24_3LE`):
+  `./build/vani_probe <card> 0 c` must say `fmt=32 bits=24` and a `bpf` of 3 for
+  each channel, if the device offers nothing else. Then a recording with vansh.
 - [ ] **The programs aloud on the analog card**, from a desktop session: the
   ones in the table's second row, and `play_tone`, `mixer_test` and
   `vanitone`. Nothing on record says that somebody heard one of them since the
@@ -171,7 +118,7 @@ Still to run, and each adds or changes a row:
 **Done when** the table has a dated row for every card in the machine, and
 says "not tried" for USB until somebody has.
 
-### 5. Count dropouts under load
+### 3. Count dropouts under load
 
 - [ ] Waits for a consumer that needs the number, or for a quiet machine. A
   harness that plays for minutes, adds CPU load (a busy thread, or
@@ -228,14 +175,6 @@ And in the 1.3.1 sweep (the arguments are in the
 
 ## Small corrections to make
 
-- `README.md`, "Consumers": add **vansh** to the table of programs that call
-  vani today: the voice shell, the first that records from a microphone.
-- `README.md` (the hardware table) says HDMI was "never round-tripped", and
-  `docs/development/state.md` "not yet round-tripped". vansh 0.2.0 was heard
-  over HDMI on 2026-12-22.
-- `docs/development/state.md`, "Downstream Consumers": add vansh. It is also
-  the first live consumer of `src/mixer.cyr`, which that section calls not yet
-  exercised by one.
 - `CLAUDE.md` calls this file "completed, backlog, future, v1.0 criteria". It
   holds open work, what was turned down, and the two recurring checklists
   below.

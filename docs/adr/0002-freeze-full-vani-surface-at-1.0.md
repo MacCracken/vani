@@ -60,6 +60,10 @@ change requiring a **2.0.0** major bump.
 - **Not reversible** — a 1.0.0 freeze is a public commitment. There is no
   trigger that un-freezes; corrections flow through normal SemVer (patch for
   fixes, minor for additions, major for breaks).
+  *Addition (2026-12-30, 1.3.6):* additions ship in a patch too. A release of
+  a folded library is a patch unless the maintainer says otherwise, and 1.3.6
+  adds nine calls that way. What the freeze protects is unchanged: no listed
+  symbol is removed or changes its signature without a major.
 
 ## Alternatives considered
 
