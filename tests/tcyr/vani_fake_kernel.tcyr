@@ -267,6 +267,97 @@ var _fk_ctl_fail_req = 0;     # this request fails with _fk_ctl_fail_errno
 var _fk_ctl_fail_errno = 0;
 var _fk_list_calls = 0;
 var _fk_list_fail_call = 0;   # 1 = the count pass fails, 2 = the fill pass
+var _fk_ctl_calls = 0;        # INFO / READ / WRITE calls
+var _fk_ctl_last_id = 0;      # the 64-byte id the last of them carried
+
+# A card with several controls (1.3.6): while _fk_nctls is 0 the fake has
+# the one control above, whatever id it is asked for. Each row is a
+# 64-byte snd_ctl_elem_id, then type, count, min, max, value.
+var _fk_ctls = 0;
+var _fk_nctls = 0;
+
+enum FkCtlRow {
+    FK_CTL_ROW   = 104;
+    FK_CTL_TYPE  = 64;
+    FK_CTL_COUNT = 72;
+    FK_CTL_MIN   = 80;
+    FK_CTL_MAX   = 88;
+    FK_CTL_VALUE = 96;
+}
+
+fn _fk_ctl_row(k): i64 { return _fk_ctls + k * FK_CTL_ROW; }
+
+fn _fk_ctl_add(numid, iface, device, index, name, type, max, value): i64 {
+    var row = _fk_ctl_row(_fk_nctls);
+    _ctl_elem_id_init(row, iface, name);
+    store32(row + CTL_ELEM_ID_NUMID, numid);
+    store32(row + CTL_ELEM_ID_DEVICE, device);
+    store32(row + CTL_ELEM_ID_INDEX, index);
+    store64(row + FK_CTL_TYPE, type);
+    store64(row + FK_CTL_COUNT, 2);
+    store64(row + FK_CTL_MIN, 0);
+    store64(row + FK_CTL_MAX, max);
+    store64(row + FK_CTL_VALUE, value);
+    _fk_nctls = _fk_nctls + 1;
+    return 0;
+}
+
+# snd_ctl_find_id: a numid that is not 0 decides alone; without one,
+# interface, device, subdevice, name and index must all match.
+fn _fk_ctl_find(id): i64 {
+    var k = 0;
+    var hit = 0;
+    while (k < _fk_nctls) {
+        var row = _fk_ctl_row(k);
+        if (hit == 0) {
+            if (load32(id) != 0) {
+                if (load32(id) == load32(row)) { hit = row; }
+            } else {
+                if (_fk_memeq(id + 4, row + 4, CTL_ELEM_ID_SIZE - 4) == 1) { hit = row; }
+            }
+        }
+        k = k + 1;
+    }
+    return hit;
+}
+
+# The ioctls on that card. The kernel writes the found control's whole id
+# back into the caller's struct, so this does too.
+fn _fk_ctl_card(request, argp): i64 {
+    if (request == SNDRV_CTL_IOCTL_ELEM_LIST) {
+        var space = load32(argp + CTL_ELEM_LIST_SPACE);
+        var used = _fk_nctls;
+        if (used > space) { used = space; }
+        var k = 0;
+        while (k < used) {
+            memcpy(load64(argp + CTL_ELEM_LIST_PIDS) + k * CTL_ELEM_ID_SIZE, _fk_ctl_row(k), CTL_ELEM_ID_SIZE);
+            k = k + 1;
+        }
+        store32(argp + CTL_ELEM_LIST_COUNT, _fk_nctls);
+        store32(argp + CTL_ELEM_LIST_USED, used);
+        return 0;
+    }
+    var row = _fk_ctl_find(argp);
+    if (row == 0) { return 0 - 2; }
+    memcpy(argp, row, CTL_ELEM_ID_SIZE);
+    if (request == SNDRV_CTL_IOCTL_ELEM_INFO) {
+        store32(argp + CTL_ELEM_INFO_TYPE, load64(row + FK_CTL_TYPE));
+        store32(argp + CTL_ELEM_INFO_COUNT, load64(row + FK_CTL_COUNT));
+        store64(argp + CTL_ELEM_INFO_INTEGER_MIN, load64(row + FK_CTL_MIN));
+        store64(argp + CTL_ELEM_INFO_INTEGER_MAX, load64(row + FK_CTL_MAX));
+        store64(argp + CTL_ELEM_INFO_INTEGER_STEP, 0);
+        return 0;
+    }
+    if (request == SNDRV_CTL_IOCTL_ELEM_READ) {
+        store64(argp + CTL_ELEM_VALUE_INT_BASE, load64(row + FK_CTL_VALUE));
+        return 0;
+    }
+    if (request == SNDRV_CTL_IOCTL_ELEM_WRITE) {
+        store64(row + FK_CTL_VALUE, load64(argp + CTL_ELEM_VALUE_INT_BASE));
+        return 0;
+    }
+    return 0 - 25;
+}
 
 # The kernel's step test: (u64)v % step, 2^64 mod step by doubling.
 fn _fk_step_ok(v, step): i64 {
@@ -288,7 +379,12 @@ fn _fk_step_ok(v, step): i64 {
 }
 
 fn _fk_ctl(request, argp): i64 {
+    if (request != SNDRV_CTL_IOCTL_ELEM_LIST) {
+        _fk_ctl_calls = _fk_ctl_calls + 1;
+        memcpy(_fk_ctl_last_id, argp, CTL_ELEM_ID_SIZE);
+    }
     if (request == _fk_ctl_fail_req) { return _fk_ctl_fail_errno; }
+    if (_fk_nctls > 0) { return _fk_ctl_card(request, argp); }
     if (request == SNDRV_CTL_IOCTL_ELEM_INFO) {
         store32(argp + CTL_ELEM_INFO_TYPE, _fk_ctl_type);
         store32(argp + CTL_ELEM_INFO_COUNT, _fk_ctl_count);
@@ -341,6 +437,8 @@ fn _fk_ctl_reset(): i64 {
     _fk_ctl_fail_errno = 0;
     _fk_list_calls = 0;
     _fk_list_fail_call = 0;
+    _fk_ctl_calls = 0;
+    _fk_nctls = 0;
     return 0;
 }
 
@@ -1062,6 +1160,198 @@ fn test_fk_mixer_unplug_every_site() {
     return 0;
 }
 
+# ----------------------------------------------------------------
+# By entry of the listing (1.3.6): controls that share a name
+# ----------------------------------------------------------------
+# The rows an HDMI card and a codec with two recorders have. The numids
+# are not the positions, so a call that mixes the two up is seen. The two
+# volumes have ranges of their own: ELEM_INFO must be asked about the
+# same control as ELEM_READ and ELEM_WRITE.
+
+fn _fk_shared_names_card(): i64 {
+    _fk_reset();
+    _fk_ctl_reset();
+    var bool_t = SNDRV_CTL_ELEM_TYPE_BOOLEAN;
+    var int_t = SNDRV_CTL_ELEM_TYPE_INTEGER;
+    _fk_ctl_add(11, SNDRV_CTL_ELEM_IFACE_CARD, 0, 0, "HDMI/DP,pcm=3 Jack", bool_t, 1, 0);
+    _fk_ctl_add(13, SNDRV_CTL_ELEM_IFACE_MIXER, 0, 0, "IEC958 Playback Switch", bool_t, 1, 1);
+    _fk_ctl_add(17, SNDRV_CTL_ELEM_IFACE_MIXER, 0, 1, "IEC958 Playback Switch", bool_t, 1, 1);
+    _fk_ctl_add(19, SNDRV_CTL_ELEM_IFACE_MIXER, 0, 0, "Capture Volume", int_t, 63, 63);
+    _fk_ctl_add(23, SNDRV_CTL_ELEM_IFACE_MIXER, 0, 1, "Capture Volume", int_t, 31, 31);
+    _fk_ctl_add(29, SNDRV_CTL_ELEM_IFACE_MIXER, 2, 0, "Capture Volume", int_t, 127, 127);
+    _fk_ctl_add(31, SNDRV_CTL_ELEM_IFACE_PCM, 7, 0, "ELD", SNDRV_CTL_ELEM_TYPE_BYTES, 0, 0);
+    return _fk_mixer();
+}
+
+fn _fk_ctl_val(k): i64 { return load64(_fk_ctl_row(k) + FK_CTL_VALUE); }
+
+fn _fk_list(m): i64 {
+    var t, lh = vani_mixer_list_elements(m);
+    if (is_ok(t) == 0) { return 0; }
+    return lh;
+}
+
+fn test_fk_mixer_by_entry() {
+    var m = _fk_shared_names_card();
+    var lh = _fk_list(m);
+    assert_eq(vani_mixer_list_count(lh), 7, "the listing has all seven controls");
+    assert_eq(vani_mixer_list_iface(lh, 0), SNDRV_CTL_ELEM_IFACE_CARD, "a jack: interface CARD");
+    assert_eq(vani_mixer_list_iface(lh, 2), SNDRV_CTL_ELEM_IFACE_MIXER, "a switch: interface MIXER");
+    assert_eq(vani_mixer_list_iface(lh, 6), SNDRV_CTL_ELEM_IFACE_PCM, "an ELD: interface PCM");
+    assert_eq(vani_mixer_list_device(lh, 6), 7, "of PCM device 7");
+    assert_eq(vani_mixer_list_index(lh, 1), 0, "the first IEC958 switch: index 0");
+    assert_eq(vani_mixer_list_index(lh, 2), 1, "the second: index 1");
+    assert_eq(vani_mixer_list_device(lh, 4), 0, "the second recorder: device 0");
+    assert_eq(vani_mixer_list_device(lh, 5), 2, "the third: device 2");
+    var ids = alloc(7 * CTL_ELEM_ID_SIZE);
+    memcpy(ids, vani_mixer_list_pids(lh), 7 * CTL_ELEM_ID_SIZE);
+
+    # Two switches of one name, set apart from each other.
+    var t1, v1 = vani_mixer_set_mute_at(m, lh, 2, 1);
+    assert_eq(is_ok(t1), 1, "mute the second switch");
+    assert_eq(v1, 1, "Ok(muted)");
+    assert_eq(_fk_ctl_val(2), 0, "it is off");
+    assert_eq(_fk_ctl_val(1), 1, "and the first is still on");
+    var t2, v2 = vani_mixer_get_mute_at(m, lh, 1);
+    assert_eq(is_ok(t2), 1, "read the first");
+    assert_eq(v2, 0, "on");
+    var t3, v3 = vani_mixer_get_mute_at(m, lh, 2);
+    assert_eq(v3, 1, "read the second: muted");
+    vani_mixer_set_mute_at(m, lh, 1, 1);
+    vani_mixer_set_mute_at(m, lh, 2, 0);
+    assert_eq(_fk_ctl_val(1), 0, "the other way round: the first is off");
+    assert_eq(_fk_ctl_val(2), 1, "the second is on");
+
+    # Three volumes of one name, with three ranges.
+    var t4, v4 = vani_mixer_set_volume_at(m, lh, 4, 0);
+    var t5, v5 = vani_mixer_set_volume_at(m, lh, 5, 50);
+    assert_eq(is_ok(t4), 1, "the second volume to 0");
+    assert_eq(is_ok(t5), 1, "the third to 50");
+    assert_eq(_fk_ctl_val(3), 63, "the first keeps its value");
+    assert_eq(_fk_ctl_val(4), 0, "the second is 0");
+    assert_eq(_fk_ctl_val(5), 64, "the third is 64 of 0..127: its own range was used");
+    var t6, v6 = vani_mixer_get_volume_at(m, lh, 5);
+    assert_eq(v6, 50, "and reads back 50");
+    var t7, v7 = vani_mixer_get_volume_at(m, lh, 3);
+    assert_eq(v7, 100, "the first reads 100");
+    # All of an entry's id goes to the kernel, and the listing stays.
+    assert_eq(load32(_fk_ctl_last_id), 19, "the kernel was given the entry's numid");
+    assert_eq(_fk_memeq(ids, vani_mixer_list_pids(lh), 7 * CTL_ELEM_ID_SIZE), 1, "the listing is as it was");
+    vani_mixer_close(m);
+    return 0;
+}
+
+fn test_fk_mixer_by_entry_refusals() {
+    var m = _fk_shared_names_card();
+    var lh = _fk_list(m);
+    var t1, e1 = vani_mixer_set_volume_at(m, lh, 1, 50);
+    assert_eq(vani_err_code(e1), VANI_ERR_MIXER_ELEM, "a volume call on a switch: refused");
+    assert_streq(vani_err_detail(e1), "element is not INTEGER-typed", "by its type");
+    var t2, e2 = vani_mixer_get_volume_at(m, lh, 6);
+    assert_streq(vani_err_detail(e2), "element is not INTEGER-typed", "an ELD has no volume");
+    var t3, e3 = vani_mixer_set_mute_at(m, lh, 4, 1);
+    assert_streq(vani_err_detail(e3), "element is not BOOLEAN-typed", "a mute call on a volume: refused");
+    var t4, e4 = vani_mixer_get_mute_at(m, lh, 4);
+    assert_streq(vani_err_detail(e4), "element is not BOOLEAN-typed", "reading too");
+    assert_eq(_fk_ctl_val(4), 31, "and nothing was written");
+
+    # Refused before any ioctl.
+    var c0 = _fk_ctl_calls;
+    var bad = 0;
+    var i = 0 - 1;
+    while (i <= 7) {
+        var ta, ea = vani_mixer_set_volume_at(m, lh, i, 50);
+        if (vani_err_code(ea) != VANI_ERR_MIXER_ELEM) { bad = bad + 1; }
+        var tb, eb = vani_mixer_get_volume_at(m, lh, i);
+        if (vani_err_code(eb) != VANI_ERR_MIXER_ELEM) { bad = bad + 1; }
+        var tc, ec = vani_mixer_set_mute_at(m, lh, i, 1);
+        if (vani_err_code(ec) != VANI_ERR_MIXER_ELEM) { bad = bad + 1; }
+        var td, ed = vani_mixer_get_mute_at(m, lh, i);
+        if (vani_err_code(ed) != VANI_ERR_MIXER_ELEM) { bad = bad + 1; }
+        if (vani_mixer_list_iface(lh, i) != 0 - 1)  { bad = bad + 1; }
+        if (vani_mixer_list_device(lh, i) != 0 - 1) { bad = bad + 1; }
+        if (vani_mixer_list_index(lh, i) != 0 - 1)  { bad = bad + 1; }
+        i = i + 8;
+    }
+    assert_eq(bad, 0, "position -1 and position 7 of seven: each call refuses");
+    var t5, e5 = vani_mixer_set_volume_at(m, 0, 0, 50);
+    assert_streq(vani_err_detail(e5), "no such list entry", "a null list, set_volume");
+    var t6, e6 = vani_mixer_get_volume_at(m, 0, 0);
+    assert_streq(vani_err_detail(e6), "no such list entry", "get_volume");
+    var t7, e7 = vani_mixer_set_mute_at(m, 0, 0, 1);
+    assert_streq(vani_err_detail(e7), "no such list entry", "set_mute");
+    var t8, e8 = vani_mixer_get_mute_at(m, 0, 0);
+    assert_streq(vani_err_detail(e8), "no such list entry", "get_mute");
+    assert_eq(vani_mixer_list_iface(0, 0), 0 - 1, "a null list, iface");
+    assert_eq(vani_mixer_list_device(0, 0), 0 - 1, "device");
+    assert_eq(vani_mixer_list_index(0, 0), 0 - 1, "index");
+    var t9, e9 = vani_mixer_set_volume_at(m, lh, 3, 101);
+    assert_eq(vani_err_code(e9), VANI_ERR_MIXER_ELEM, "101 percent");
+    var t10, e10 = vani_mixer_set_mute_at(m, lh, 1, 2);
+    assert_eq(vani_err_code(e10), VANI_ERR_MIXER_ELEM, "muted 2");
+    var t11, e11 = vani_mixer_set_volume_at(0, lh, 3, 50);
+    assert_eq(vani_err_code(e11), VANI_ERR_MIXER_ELEM, "no mixer, set_volume");
+    var t12, e12 = vani_mixer_get_volume_at(0, lh, 3);
+    assert_eq(vani_err_code(e12), VANI_ERR_MIXER_ELEM, "no mixer, get_volume");
+    var t13, e13 = vani_mixer_set_mute_at(0, lh, 1, 1);
+    assert_eq(vani_err_code(e13), VANI_ERR_MIXER_ELEM, "no mixer, set_mute");
+    var t14, e14 = vani_mixer_get_mute_at(0, lh, 1);
+    assert_eq(vani_err_code(e14), VANI_ERR_MIXER_ELEM, "no mixer, get_mute");
+    assert_eq(_fk_ctl_calls, c0, "none of these reached the kernel");
+
+    # A control that went away and came back is a new one, with a new
+    # number: the old entry must not reach it.
+    store32(_fk_ctl_row(3), 37);
+    var t15, e15 = vani_mixer_get_volume_at(m, lh, 3);
+    assert_eq(vani_err_code(e15), VANI_ERR_MIXER_ELEM, "an entry whose control is gone: MIXER_ELEM");
+    assert_streq(vani_err_detail(e15), "ELEM_INFO failed", "from ELEM_INFO");
+    var t16, v16 = vani_mixer_get_volume(m, "Capture Volume");
+    assert_eq(v16, 100, "while its name finds the new control");
+
+    # A card that was unplugged.
+    _fk_ctl_fail_errno = 0 - 19;
+    _fk_ctl_fail_req = SNDRV_CTL_IOCTL_ELEM_READ;
+    var t17, e17 = vani_mixer_get_mute_at(m, lh, 2);
+    assert_eq(vani_err_code(e17), VANI_ERR_DISCONNECTED, "-ENODEV at ELEM_READ: DISCONNECTED");
+    _fk_ctl_fail_req = SNDRV_CTL_IOCTL_ELEM_WRITE;
+    var t18, e18 = vani_mixer_set_volume_at(m, lh, 4, 10);
+    assert_eq(vani_err_code(e18), VANI_ERR_DISCONNECTED, "at ELEM_WRITE too");
+    vani_mixer_close(m);
+    return 0;
+}
+
+# The calls by name ask the kernel what they asked through 1.3.5: the
+# same id, to the byte, at every ioctl, and so the first control.
+fn test_fk_mixer_by_name_is_unchanged() {
+    var m = _fk_shared_names_card();
+    var want = alloc(CTL_ELEM_ID_SIZE);
+    memset(want, 0, CTL_ELEM_ID_SIZE);
+    store32(want + CTL_ELEM_ID_IFACE, SNDRV_CTL_ELEM_IFACE_MIXER);
+    memcpy(want + CTL_ELEM_ID_NAME_OFF, "Capture Volume", 14);
+    var t1, v1 = vani_mixer_set_volume(m, "Capture Volume", 0);
+    assert_eq(is_ok(t1), 1, "set_volume by name");
+    assert_eq(_fk_memeq(_fk_ctl_last_id, want, CTL_ELEM_ID_SIZE), 1, "ELEM_WRITE carries interface and name, no numid");
+    assert_eq(_fk_ctl_val(3), 0, "the first of the three is set");
+    assert_eq(_fk_ctl_val(4), 31, "the second is not");
+    assert_eq(_fk_ctl_val(5), 127, "nor the third");
+    var t2, v2 = vani_mixer_get_volume(m, "Capture Volume");
+    assert_eq(v2, 0, "get_volume by name");
+    assert_eq(_fk_memeq(_fk_ctl_last_id, want, CTL_ELEM_ID_SIZE), 1, "ELEM_READ carries the same id");
+    memset(want + CTL_ELEM_ID_NAME_OFF, 0, CTL_ELEM_ID_NAME_LEN);
+    memcpy(want + CTL_ELEM_ID_NAME_OFF, "IEC958 Playback Switch", 22);
+    var t3, v3 = vani_mixer_set_mute(m, "IEC958 Playback Switch", 1);
+    assert_eq(_fk_memeq(_fk_ctl_last_id, want, CTL_ELEM_ID_SIZE), 1, "set_mute: the same kind of id");
+    assert_eq(_fk_ctl_val(1), 0, "the first switch is off");
+    assert_eq(_fk_ctl_val(2), 1, "the second is not");
+    var t4, v4 = vani_mixer_get_mute(m, "IEC958 Playback Switch");
+    assert_eq(v4, 1, "get_mute by name");
+    assert_eq(_fk_memeq(_fk_ctl_last_id, want, CTL_ELEM_ID_SIZE), 1, "and its id");
+    var t5, e5 = vani_mixer_get_mute(m, "HDMI/DP,pcm=3 Jack");
+    assert_eq(vani_err_code(e5), VANI_ERR_MIXER_ELEM, "a name does not reach another interface");
+    vani_mixer_close(m);
+    return 0;
+}
+
 # ================================================================
 # Opens: the errno, and allocation failure
 # ================================================================
@@ -1146,6 +1436,8 @@ fn main() {
     _fk_script_st = alloc(64);
     _fk_log = alloc(4096);
     _fk_rates = alloc(64);
+    _fk_ctls = alloc(16 * FK_CTL_ROW);
+    _fk_ctl_last_id = alloc(CTL_ELEM_ID_SIZE);
     test_group("fake kernel: transport");
     test_fk_reissue_once();
     test_fk_unplug_reads_disconnected();
@@ -1167,6 +1459,9 @@ fn main() {
     test_fk_mixer_volume_end_to_end();
     test_fk_mixer_mute_end_to_end();
     test_fk_mixer_unplug_every_site();
+    test_fk_mixer_by_entry();
+    test_fk_mixer_by_entry_refusals();
+    test_fk_mixer_by_name_is_unchanged();
     test_group("fake kernel: opens");
     test_fk_open_errno_and_alloc_failure();
     test_group("fake kernel: observability clock");

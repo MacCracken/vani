@@ -133,11 +133,11 @@ The element ID descriptor and the value union are large structs —
 1224 B, `snd_ctl_elem_list` 80 B, all pinned by tests against the UAPI
 headers. Volume and mute read/write shipped at 0.3.0.
 
-Three properties are load-bearing and easy to get wrong:
+Four properties are load-bearing and easy to get wrong:
 
 - **Every value entry point type-gates first.** `ELEM_READ` and
   `ELEM_WRITE` have no kernel-side type check, so reading an INTEGER
-  element as BOOLEAN returns a confident, wrong answer. All four
+  element as BOOLEAN returns a confident, wrong answer. All eight
   accessors issue `ELEM_INFO` and reject the wrong type; `get_mute` was
   the one that did not, until 1.2.0.
 - **The element count is bounded before use.** `count` arrives from the
@@ -145,12 +145,20 @@ Three properties are load-bearing and easy to get wrong:
   A count above the UAPI's `integer.value[128]` extent is rejected
   (Err), and the two-pass `ELEM_LIST` clamps the second pass's `used`
   to what the first pass actually allocated.
-- **Name calls reach index 0 of a MIXER element only.** The value calls
+- **A name reaches index 0 of a MIXER element only.** The calls by name
+  (`vani_mixer_get_volume`, `_set_volume`, `_get_mute`, `_set_mute`)
   address an element by iface MIXER, device 0, subdevice 0, index 0 and
-  its name. The list returns every element, so entries with index > 0
-  or on another interface are not reachable by name —
-  `_vani_mixer_list_addressable` says which are (documented at 1.3.1;
-  id-based calls are a roadmap item).
+  its name. Entries with a higher index, of another device or on another
+  interface share a name with that one or are not found at all —
+  `_vani_mixer_list_addressable` says which entries a name reaches.
+- **An entry of the listing reaches itself.** The same four calls with
+  `_at` take the listing and a position in it (1.3.6). They send the
+  entry's id, whose numid is the kernel's own number for the element, and
+  the kernel looks at nothing else. `vani_mixer_list_iface`, `_device`
+  and `_index` tell two entries of one name apart. A numid is not used
+  again while the card is there, so the entry of an element that has gone
+  answers an error, never another element. Take a new listing when a card
+  was opened again.
 
 ## yukti integration
 

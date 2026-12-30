@@ -2685,7 +2685,9 @@ fn test_mixer_elem_info_fails_on_bad_fd() {
     var m = alloc(16);
     store64(m, 0 - 1);
     var info[272];
-    assert(_vani_mixer_elem_info(m, "Master Playback Volume", &info) < 0,
+    var eid[64];
+    _ctl_elem_id_init(&eid, SNDRV_CTL_ELEM_IFACE_MIXER, "Master Playback Volume");
+    assert(_vani_mixer_elem_info(m, &eid, &info) < 0,
       "ELEM_INFO on fd -1 returns negative");
     return 0;
 }

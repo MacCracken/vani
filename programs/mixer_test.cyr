@@ -2,21 +2,20 @@
 #
 # Opens the control device for a card, enumerates every element via
 # vani_mixer_list_elements, describes each one with ELEM_INFO by its
-# listed id, and — for the entries a name call reaches
-# (_vani_mixer_list_addressable: MIXER, device 0, subdevice 0, index 0)
-# — reads it with vani_mixer_get_volume / vani_mixer_get_mute. Entries
-# with index > 0 print as "name,N", other interfaces with their iface
-# number; neither is read by name, because a name call would reach a
-# different element (index 0) or none. FAIL if any element cannot be
-# described. (Through 1.3.0 this queried every entry by name, printed
-# "[info FAIL]" or index 0's data for those entries, and still said
-# PASS.) **Read-only.** No writes that change audio state.
+# listed id, and reads every volume and every switch through its own
+# entry (vani_mixer_get_volume_at / vani_mixer_get_mute_at). So two
+# elements of one name each show their own value: the second HDMI
+# output's "IEC958 Playback Switch,1", a second recorder's
+# "Capture Switch,1". Entries that no name call reaches are marked; an
+# index above 0 prints as "name,N", a device above 0 as "(device N)" and
+# another interface than MIXER with its number. FAIL if any element
+# cannot be described. **Read-only.** No writes that change audio state.
 #
 # Roadmap v0.3.0 #2-#7. Verifies the snd_ctl_elem_id /
 # snd_ctl_elem_info / snd_ctl_elem_value / snd_ctl_elem_list
 # struct layouts against real hardware.
 #
-# Defaults to card 1 — edit MIXER_CARD for your hardware.
+# Usage: vani_mixer_test [card]   (card 1 when none is given)
 
 include "src/lib.cyr"
 
@@ -28,11 +27,14 @@ fn _puts(s) { sys_write(1, s, strlen(s)); return 0; }
 
 fn main() {
     alloc_init();
+    args_init();
+    var card = MIXER_CARD;
+    if (argc() > 1) { card = atoi(argv(1)); }
     _puts("vani mixer probe — card ");
-    fmt_int(MIXER_CARD);
+    fmt_int(card);
     _puts("\n");
 
-    var ores_tag, ores = vani_mixer_open(MIXER_CARD);
+    var ores_tag, ores = vani_mixer_open(card);
     if (is_ok(ores_tag) == 0) {
         _puts("open: FAIL\n");
         return 1;
@@ -66,12 +68,18 @@ fn main() {
         fmt_int(i);
         _puts(". ");
         sys_write(1, name_buf, strlen(name_buf));
-        var idx = load32(idp + CTL_ELEM_ID_INDEX);
+        var idx = vani_mixer_list_index(lh, i);
         if (idx != 0) {
             _puts(",");
             fmt_int(idx);
         }
-        var iface = load32(idp + CTL_ELEM_ID_IFACE);
+        var devno = vani_mixer_list_device(lh, i);
+        if (devno != 0) {
+            _puts(" (device ");
+            fmt_int(devno);
+            _puts(")");
+        }
+        var iface = vani_mixer_list_iface(lh, i);
         if (iface != SNDRV_CTL_ELEM_IFACE_MIXER) {
             _puts(" (iface ");
             fmt_int(iface);
@@ -91,7 +99,7 @@ fn main() {
         }
         var t     = load32(&info + CTL_ELEM_INFO_TYPE);
         var count = load32(&info + CTL_ELEM_INFO_COUNT);
-        var by_name = _vani_mixer_list_addressable(lh, i);
+        var by_name: bool = _vani_mixer_list_addressable(lh, i);
 
         if (t == SNDRV_CTL_ELEM_TYPE_INTEGER) {
             var min = load64(&info + CTL_ELEM_INFO_INTEGER_MIN);
@@ -103,29 +111,21 @@ fn main() {
             _puts(" count=");
             fmt_int(count);
             _puts("]");
-            if (by_name) {
-                var vres_tag, vres = vani_mixer_get_volume(m, name_buf);
-                if (is_ok(vres_tag) == 1) {
-                    _puts(" → ");
-                    fmt_int(vres);
-                    _puts("%");
-                }
-            } else {
-                _puts(" (not reachable by name)");
+            var vres_tag, vres = vani_mixer_get_volume_at(m, lh, i);
+            if (is_ok(vres_tag) == 1) {
+                _puts(" → ");
+                fmt_int(vres);
+                _puts("%");
             }
         } else {
             if (t == SNDRV_CTL_ELEM_TYPE_BOOLEAN) {
                 _puts("  [BOOL count=");
                 fmt_int(count);
                 _puts("]");
-                if (by_name) {
-                    var bres_tag, bres = vani_mixer_get_mute(m, name_buf);
-                    if (is_ok(bres_tag) == 1) {
-                        if (bres == 1) { _puts(" → MUTED"); }
-                        if (bres == 0) { _puts(" → on"); }
-                    }
-                } else {
-                    _puts(" (not reachable by name)");
+                var bres_tag, bres = vani_mixer_get_mute_at(m, lh, i);
+                if (is_ok(bres_tag) == 1) {
+                    if (bres == 1) { _puts(" → MUTED"); }
+                    if (bres == 0) { _puts(" → on"); }
                 }
             } else {
                 _puts("  [type=");
@@ -135,6 +135,7 @@ fn main() {
                 _puts("]");
             }
         }
+        if (!by_name) { _puts(" (not reachable by name)"); }
         _puts("\n");
         i = i + 1;
     }
