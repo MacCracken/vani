@@ -7,7 +7,7 @@
 # discovery (yukti's job) feeds straight into open (vani's job).
 #
 # VaniDevice struct layout (64 bytes):
-#   +0:  audio_h   — pointer to the audio handle (32 bytes, src/alsa.cyr);
+#   +0:  audio_h   — pointer to the audio handle (src/alsa.cyr);
 #                    0 once vani_close has run
 #   +8:  card      — ALSA card number
 #   +16: device    — ALSA device number
@@ -182,7 +182,8 @@ fn _vani_device_scratch(d, need_bytes): i64 {
 }
 
 # Bytes per frame the KERNEL moves on this device: channels times the
-# physical sample width, from the raw handle's cache, which
+# physical sample width of the configured FORMAT (S24_LE and S24_3LE are
+# both 24 bits, 4 and 3 bytes), from the raw handle's cache, which
 # audio_set_params_fmt rewrites after every successful HW_PARAMS no
 # matter who issued it. 0 when the device is closed or its raw handle
 # holds no configuration. The ring transfers size the buffer they hand
@@ -193,7 +194,7 @@ fn _vani_device_scratch(d, need_bytes): i64 {
 fn _vani_device_kernel_bpf(d): i64 {
     var h = vani_audio_handle(d);
     if (h == 0) { return 0; }
-    var bps = _alsa_phys_bytes_for_bits(audio_bit_depth(h));
+    var bps = _alsa_phys_bytes_for_format(_audio_handle_format(h));
     var ch = audio_channels(h);
     if (bps <= 0) { return 0; }
     if (ch <= 0)  { return 0; }
@@ -574,7 +575,10 @@ fn vani_open_yukti(desc): i64 {
 #   3. RATE     — likewise; a fixed-rate card's single value is the pick.
 #   4. FORMAT   — preferred bit set AND a format vani can program? use
 #                 it. Otherwise walk quality preference
-#                 S32 → S24 → S16 → S8 → U8.
+#                 S32 → S24 → S16 → S8 → U8, and S24_3LE last: it is
+#                 taken when the device offers nothing before it
+#                 (1.3.6), so no device gets another format than it
+#                 got. Ask for it to have it: `preferred` comes first.
 #   5. VERIFY   — HW_REFINE the exact (format, channels, rate) box, the
 #                 request vani_configure will send. Refused → move
 #                 channels, then rate, to the nearest value the device
@@ -772,8 +776,8 @@ fn _negotiate_format_pick(hwp, preferred_fmt): i64 {
     # Honour `preferred` only when vani can program it: the formats
     # _alsa_bits_for_format knows are exactly the ones
     # audio_set_params_fmt accepts. Through 1.3.0 any set bit was taken,
-    # so a preferred format vani does not name (S24_3LE = 32, on a USB
-    # DAC that lists it) came back Ok with bit_depth 0, which
+    # so a preferred format vani does not name (S24_3LE = 32 then; since
+    # 1.3.6 it is one vani names) came back Ok with bit_depth 0, which
     # vani_configure then refused, and the walk below never ran. (The
     # kernel refines only the low 64 mask bits; bits 64-255 come back as
     # vani set them, all ones, which this gate also keeps out.)
@@ -796,6 +800,12 @@ fn _negotiate_format_pick(hwp, preferred_fmt): i64 {
     }
     if (_hwp_mask_has_bit(hwp, fmt_mask_idx, SND_PCM_FORMAT_U8)) {
         return SND_PCM_FORMAT_U8;
+    }
+    # Last, not beside S24_LE: a device with S16_LE and S24_3LE (common on
+    # USB) answered S16_LE through 1.3.5, and a caller that handles S16 /
+    # S24 / S32 must not be handed 3-byte samples it did not ask for.
+    if (_hwp_mask_has_bit(hwp, fmt_mask_idx, SND_PCM_FORMAT_S24_3LE)) {
+        return SND_PCM_FORMAT_S24_3LE;
     }
     return 0 - 1;
 }

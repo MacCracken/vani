@@ -86,6 +86,7 @@ fn test_bytes_per_sample() {
     assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_S16_LE),   2, "s16");
     assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_S16_BE),   2, "s16 be");
     assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_S24_LE),   4, "s24 in 32");
+    assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_S24_3LE),  3, "s24 in 3 bytes");
     assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_S32_LE),   4, "s32");
     assert_eq(vani_bytes_per_sample(SND_PCM_FORMAT_FLOAT_LE), 4, "float");
     return 0;
@@ -724,6 +725,7 @@ fn test_alsa_bits_for_format() {
     assert_eq(_alsa_bits_for_format(SND_PCM_FORMAT_U8),       8,  "U8");
     assert_eq(_alsa_bits_for_format(SND_PCM_FORMAT_S16_LE),   16, "S16_LE");
     assert_eq(_alsa_bits_for_format(SND_PCM_FORMAT_S24_LE),   24, "S24_LE");
+    assert_eq(_alsa_bits_for_format(SND_PCM_FORMAT_S24_3LE),  24, "S24_3LE");
     assert_eq(_alsa_bits_for_format(SND_PCM_FORMAT_S32_LE),   32, "S32_LE");
     assert_eq(_alsa_bits_for_format(SND_PCM_FORMAT_FLOAT_LE), 32, "FLOAT_LE");
     assert_eq(_alsa_bits_for_format(99),                       0,  "unknown → 0");
@@ -1023,6 +1025,7 @@ fn test_alsa_format_literals() {
     assert_eq(SND_PCM_FORMAT_S24_LE,   6,  "S24_LE=6");
     assert_eq(SND_PCM_FORMAT_S32_LE,   10, "S32_LE=10");
     assert_eq(SND_PCM_FORMAT_FLOAT_LE, 14, "FLOAT_LE=14");
+    assert_eq(SND_PCM_FORMAT_S24_3LE,  32, "S24_3LE=32");
     return 0;
 }
 
@@ -1086,30 +1089,46 @@ fn test_ring_new_rejects_bad_capacity() {
     return 0;
 }
 
-# H-1 regression: physical sample width, not bit_depth / 8. S24_LE
-# is the trap — 24 bits of signal in a 32-bit slot, so 4 bytes.
-fn test_alsa_phys_bytes_for_bits() {
-    assert_eq(_alsa_phys_bytes_for_bits(8),  1, "8-bit -> 1 byte");
-    assert_eq(_alsa_phys_bytes_for_bits(16), 2, "16-bit -> 2 bytes");
-    assert_eq(_alsa_phys_bytes_for_bits(24), 4, "24-bit -> 4 bytes (NOT 3)");
-    assert_eq(_alsa_phys_bytes_for_bits(32), 4, "32-bit -> 4 bytes");
-    assert_eq(_alsa_phys_bytes_for_bits(0),  0, "unknown -> 0 (fail closed)");
-    assert_eq(_alsa_phys_bytes_for_bits(12), 0, "unknown -> 0 (fail closed)");
+# H-1 regression: the stored width of a sample, not bit_depth / 8. The
+# two 24-bit formats are the trap: S24_LE is 4 bytes, S24_3LE is 3.
+fn test_alsa_phys_bytes_for_format() {
+    assert_eq(_alsa_phys_bytes_for_format(SND_PCM_FORMAT_S8),       1, "S8: 1 byte");
+    assert_eq(_alsa_phys_bytes_for_format(SND_PCM_FORMAT_U8),       1, "U8: 1 byte");
+    assert_eq(_alsa_phys_bytes_for_format(SND_PCM_FORMAT_S16_LE),   2, "S16_LE: 2 bytes");
+    assert_eq(_alsa_phys_bytes_for_format(SND_PCM_FORMAT_S16_BE),   2, "S16_BE: 2 bytes");
+    assert_eq(_alsa_phys_bytes_for_format(SND_PCM_FORMAT_S24_LE),   4, "S24_LE: 4 bytes (NOT 3)");
+    assert_eq(_alsa_phys_bytes_for_format(SND_PCM_FORMAT_S24_3LE),  3, "S24_3LE: 3 bytes");
+    assert_eq(_alsa_phys_bytes_for_format(SND_PCM_FORMAT_S32_LE),   4, "S32_LE: 4 bytes");
+    assert_eq(_alsa_phys_bytes_for_format(SND_PCM_FORMAT_FLOAT_LE), 4, "FLOAT_LE: 4 bytes");
+    assert_eq(_alsa_phys_bytes_for_format(99),    0, "unknown -> 0 (fail closed)");
+    assert_eq(_alsa_phys_bytes_for_format(0 - 1), 0, "no format -> 0 (fail closed)");
     return 0;
 }
 
 # The raw audio_* layer and the vani_* format layer must agree on
 # frame stride. They disagreed for S24_LE from v0.2.0 to 1.1.4, which
-# is what let H-1 through: format.cyr said 4, alsa.cyr said 3.
+# is what let H-1 through: format.cyr said 4, alsa.cyr said 3. Every
+# format number the kernel can refine (0..63) is asked, and each one
+# with a width must have a size too.
 fn test_phys_width_agrees_with_format_layer() {
-    assert_eq(_alsa_phys_bytes_for_bits(8),
-      vani_bytes_per_sample(SND_PCM_FORMAT_S8),     "S8 agrees");
-    assert_eq(_alsa_phys_bytes_for_bits(16),
-      vani_bytes_per_sample(SND_PCM_FORMAT_S16_LE), "S16_LE agrees");
-    assert_eq(_alsa_phys_bytes_for_bits(24),
-      vani_bytes_per_sample(SND_PCM_FORMAT_S24_LE), "S24_LE agrees");
-    assert_eq(_alsa_phys_bytes_for_bits(32),
-      vani_bytes_per_sample(SND_PCM_FORMAT_S32_LE), "S32_LE agrees");
+    var f = 0;
+    var differ = 0;
+    var half = 0;
+    var known = 0;
+    while (f < 64) {
+        var n = _alsa_phys_bytes_for_format(f);
+        if (n != vani_bytes_per_sample(f)) { differ = differ + 1; }
+        var sized = 0;
+        if (n > 0) { sized = 1; }
+        var wide = 0;
+        if (_alsa_bits_for_format(f) > 0) { wide = 1; }
+        if (sized != wide) { half = half + 1; }
+        known = known + sized;
+        f = f + 1;
+    }
+    assert_eq(differ, 0, "both layers give one size for every format");
+    assert_eq(half, 0, "a format has a width exactly when it has a size");
+    assert_eq(known, 8, "vani knows eight formats");
     return 0;
 }
 
@@ -1117,13 +1136,16 @@ fn test_phys_width_agrees_with_format_layer() {
 # why audio_set_params_fmt exists. Pinning the lossiness here so that
 # nobody "simplifies" vani_configure back onto bit_depth.
 fn test_format_for_bits_is_lossy() {
-    # Three formats whose width does NOT round-trip back to themselves.
+    # Four formats whose width does NOT round-trip back to themselves.
     assert_eq(_alsa_bits_for_format(SND_PCM_FORMAT_U8), 8, "U8 is 8 bits");
     assert(_alsa_format_for_bits(8) != SND_PCM_FORMAT_U8,
       "8 bits does NOT map back to U8 (maps to S8)");
     assert_eq(_alsa_bits_for_format(SND_PCM_FORMAT_S16_BE), 16, "S16_BE is 16 bits");
     assert(_alsa_format_for_bits(16) != SND_PCM_FORMAT_S16_BE,
       "16 bits does NOT map back to S16_BE (maps to S16_LE)");
+    assert_eq(_alsa_bits_for_format(SND_PCM_FORMAT_S24_3LE), 24, "S24_3LE is 24 bits");
+    assert(_alsa_format_for_bits(24) != SND_PCM_FORMAT_S24_3LE,
+      "24 bits does NOT map back to S24_3LE (maps to S24_LE)");
     assert_eq(_alsa_bits_for_format(SND_PCM_FORMAT_FLOAT_LE), 32, "FLOAT_LE is 32 bits");
     assert(_alsa_format_for_bits(32) != SND_PCM_FORMAT_FLOAT_LE,
       "32 bits does NOT map back to FLOAT_LE (maps to S32_LE)");
@@ -1466,6 +1488,10 @@ fn test_format_and_access_mask_bit_positions() {
     assert_eq(load32(hwp + _hwp_mask_off(1)), 16384, "FLOAT_LE → bit 14");
     _hwp_mask_set_value(hwp, SNDRV_PCM_HW_PARAM_FORMAT, SND_PCM_FORMAT_S24_LE);
     assert_eq(load32(hwp + _hwp_mask_off(1)), 64, "S24_LE → bit 6");
+    assert_eq(load32(hwp + _hwp_mask_off(1) + 4), 0, "with the second word clear");
+    _hwp_mask_set_value(hwp, SNDRV_PCM_HW_PARAM_FORMAT, SND_PCM_FORMAT_S24_3LE);
+    assert_eq(load32(hwp + _hwp_mask_off(1) + 4), 1, "S24_3LE → bit 0 of the second word");
+    assert_eq(load32(hwp + _hwp_mask_off(1)), 0, "with the first word clear");
     _hwp_mask_set_value(hwp, SNDRV_PCM_HW_PARAM_ACCESS,
       SND_PCM_ACCESS_RW_INTERLEAVED);
     assert_eq(load32(hwp + _hwp_mask_off(0)), 8, "RW_INTERLEAVED → bit 3");
@@ -1520,8 +1546,7 @@ fn test_ctl_path_exact_strings() {
 # named for were never reached. With fd -1 a guard that is removed lets
 # the call reach the ioctl, which answers -EBADF, not -1.
 fn test_audio_frame_bounds_reject() {
-    var h = alloc(32);
-    store64(h, 0 - 1);
+    var h = _audio_handle_new(0 - 1);
     store64(h + 8, 48000);
     store64(h + 16, 2);
     store64(h + 24, 16);
@@ -1555,11 +1580,7 @@ fn test_audio_null_handle_guards() {
 }
 
 fn test_audio_param_range_guards() {
-    var fake = alloc(32);
-    store64(fake, 0 - 1);
-    store64(fake + 8, 0);
-    store64(fake + 16, 0);
-    store64(fake + 24, 0);
+    var fake = _audio_handle_new(0 - 1);
     assert_eq(audio_query_caps(fake, 0), 0 - 1, "query_caps null hwp");
     assert_eq(audio_set_params_full(fake, 0, 2, 16, 0, 0), 0 - 1, "rate 0 rejected");
     assert_eq(audio_set_params_full(fake, 0 - 1, 2, 16, 0, 0), 0 - 1, "rate -1 rejected");
@@ -1580,27 +1601,30 @@ fn test_audio_param_range_guards() {
 # known width with 0 channels) is pinned in
 # test_write_bytes_s24_stride_at_call_site.
 fn test_audio_write_bytes_rejects_unconfigured_handle() {
-    var fake = alloc(32);
-    store64(fake, 0 - 1);
-    store64(fake + 8, 0);
-    store64(fake + 16, 0);   # channels 0
-    store64(fake + 24, 0);   # bit_depth 0
+    var fake = _audio_handle_new(0 - 1);
     assert_eq(audio_write_bytes(fake, 0, 1024), 0 - 1, "unknown width (bps 0) → -1");
     return 0;
 }
 
-# The 32-byte audio handle's field offsets, pinned through the
-# accessors. Nothing else in the suite touches them.
+# The audio handle's field offsets, pinned through the accessors, and
+# the fresh handle's answers: unconfigured, with no format (-1, for 0 is
+# S8).
 fn test_audio_handle_accessors() {
-    var h = alloc(32);
-    store64(h,      7);
+    var h = _audio_handle_new(7);
+    assert_eq(audio_rate(h),      0, "fresh: rate 0");
+    assert_eq(audio_channels(h),  0, "fresh: 0 channels");
+    assert_eq(audio_bit_depth(h), 0, "fresh: bit depth 0");
+    assert_eq(_audio_handle_format(h), 0 - 1, "fresh: no format, not S8");
     store64(h + 8,  48000);
     store64(h + 16, 2);
-    store64(h + 24, 16);
+    store64(h + 24, 24);
+    store64(h + 32, SND_PCM_FORMAT_S24_3LE);
     assert_eq(audio_fd(h),        7,     "+0 fd");
     assert_eq(audio_rate(h),      48000, "+8 rate");
     assert_eq(audio_channels(h),  2,     "+16 channels");
-    assert_eq(audio_bit_depth(h), 16,    "+24 bit_depth");
+    assert_eq(audio_bit_depth(h), 24,    "+24 bit_depth");
+    assert_eq(_audio_handle_format(h), SND_PCM_FORMAT_S24_3LE, "+32 format");
+    assert_eq(_audio_handle_format(0), 0 - 1, "no handle: no format");
     return 0;
 }
 
@@ -1696,8 +1720,7 @@ fn test_ring_max_bytes_constant() {
 # directions: writer and readers could drift together.
 
 fn test_device_wrap_field_projection() {
-    var h = alloc(32);
-    store64(h, 0 - 1);
+    var h = _audio_handle_new(0 - 1);
     var res_tag, res = _vani_device_wrap(h, 3, 7, VANI_CAPTURE);
     assert_eq(is_ok(res_tag), 1, "wrap of a live handle is Ok");
     var d = res;
@@ -1753,6 +1776,10 @@ fn test_period_grain() {
     assert_eq(_vani_period_grain(three), 64, "S16 3ch (6 B): 64 frames = 384 B");
     var six = vani_format_new(48000, 6, 16, SND_PCM_FORMAT_S16_LE);
     assert_eq(_vani_period_grain(six), 32, "S16 5.1 (12 B): 32 frames = 384 B");
+    var p24 = vani_format_new(48000, 2, 24, SND_PCM_FORMAT_S24_3LE);
+    assert_eq(_vani_period_grain(p24), 64, "S24_3LE stereo (6 B): 64 frames = 384 B");
+    var p24m = vani_format_new(48000, 1, 24, SND_PCM_FORMAT_S24_3LE);
+    assert_eq(_vani_period_grain(p24m), 128, "S24_3LE mono (3 B): 128 frames = 384 B");
     var bad = vani_format_new(48000, 2, 0, 99);
     assert_eq(_vani_period_grain(bad), 16, "unknown format: the 16-frame floor");
     return 0;
@@ -1803,8 +1830,7 @@ fn test_device_null_guards() {
 }
 
 fn test_device_null_format_guards() {
-    var h = alloc(32);
-    store64(h, 0 - 1);
+    var h = _audio_handle_new(0 - 1);
     var d_tag, d = _vani_device_wrap(h, 0, 0, VANI_PLAYBACK);
     var _ct36, _cv36 = vani_configure(d, 0);
     assert_eq(vani_err_code(_cv36),
@@ -1831,8 +1857,7 @@ fn test_device_null_format_guards() {
 
 fn test_play_and_record_guards() {
     var buf = alloc(64);
-    var h = alloc(32);
-    store64(h, 0 - 1);
+    var h = _audio_handle_new(0 - 1);
     var d_tag, d = _vani_device_wrap(h, 0, 0, VANI_PLAYBACK);
     var _ct32, _cv32 = vani_play(0, buf, 4);
     assert_eq(vani_err_code(_cv32),
@@ -1858,8 +1883,7 @@ fn test_play_and_record_guards() {
 
 fn test_play_from_ring_guards() {
     var rb = vani_ring_new(64);
-    var h = alloc(32);
-    store64(h, 0 - 1);
+    var h = _audio_handle_new(0 - 1);
     var d_tag, d = _vani_device_wrap(h, 0, 0, VANI_PLAYBACK);
     var _ct28, _cv28 = vani_play_from_ring(0, rb);
     assert_eq(vani_err_code(_cv28),
@@ -1893,8 +1917,7 @@ fn test_play_from_ring_guards() {
 # The only producer of VANI_ERR_BUFFER_FULL anywhere in vani, and
 # it is reachable with no device at all.
 fn test_record_to_ring_guards() {
-    var h = alloc(32);
-    store64(h, 0 - 1);
+    var h = _audio_handle_new(0 - 1);
     var d_tag, d = _vani_device_wrap(h, 0, 0, VANI_CAPTURE);
     var rb = vani_ring_new(8);
     var _ct24, _cv24 = vani_record_to_ring(0, rb, 1);
@@ -2161,6 +2184,10 @@ fn test_frame_math_against_literals() {
     assert_eq(vani_frames_to_bytes(f24, 100), 2400, "100 frames");
     assert_eq(vani_bytes_to_frames(f24, 2400), 100, "2400 bytes");
     assert_eq(vani_ms_to_frames(f24, 10), 960, "10 ms at 96 kHz");
+    var p24 = vani_format_new(96000, 6, 24, SND_PCM_FORMAT_S24_3LE);
+    assert_eq(vani_bytes_per_frame(p24), 18, "6ch * 3B (S24_3LE) = 18");
+    assert_eq(vani_frames_to_bytes(p24, 100), 1800, "100 frames of it");
+    assert_eq(vani_bytes_to_frames(p24, 1817), 100, "1817 bytes are 100 whole frames");
     var fbad = vani_format_new(48000, 2, 16, 99);
     assert_eq(vani_bytes_per_frame(fbad), 0, "unknown format → bpf 0");
     assert_eq(vani_bytes_to_frames(fbad, 4096), 0, "bpf 0 → 0 frames, no divide");
@@ -2185,11 +2212,7 @@ fn test_frame_math_against_literals() {
 # `#ifdef CYRIUS_TARGET_AGNOS` / `#else`.
 
 fn _test_bad_fd_device_dir(dir): i64 {
-    var h = alloc(32);
-    store64(h, 0 - 1);        # fd = -1 → every ioctl returns -EBADF
-    store64(h + 8, 0);
-    store64(h + 16, 0);
-    store64(h + 24, 0);
+    var h = _audio_handle_new(0 - 1);        # fd = -1 → every ioctl returns -EBADF
     var _rt12, _rv12 = _vani_device_wrap(h, 0, 0, dir);
     return _rv12;
 }
@@ -2329,8 +2352,7 @@ fn test_format_is_supported_answers_one_or_zero() {
     assert_eq(vani_format_is_supported(d, no_rate), 0, "is_supported rate 0 → 0, not -1");
     var no_ch = vani_format_new(48000, 0, 16, SND_PCM_FORMAT_S16_LE);
     assert_eq(vani_format_is_supported(d, no_ch), 0, "is_supported channels 0 → 0, not -1");
-    var h = alloc(32);
-    store64(h, 0);
+    var h = _audio_handle_new(0);
     var _wt, nh = _vani_device_wrap(h, 0, 0, VANI_PLAYBACK);
     store64(nh, 0);
     assert_eq(vani_format_is_supported(nh, vani_format_default()), 0,
@@ -2377,8 +2399,7 @@ fn test_result_unwrap_passes_ok_through() {
 fn test_audio_avail_reports_room_on_linux() {
     # On Linux the blocking audio_write does the pacing, so avail
     # deliberately reports "always room". agnos routes to sys_snd_avail.
-    var fake = alloc(32);
-    store64(fake, 0 - 1);
+    var fake = _audio_handle_new(0 - 1);
     assert_eq(audio_avail(fake), AUDIO_FRAMES_MAX,
       "Linux avail() reports the frame cap");
     return 0;
@@ -2645,9 +2666,7 @@ fn test_audio_set_params_rejects_bad_input() {
     assert_eq(audio_set_params_fmt(0, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 0), 0 - 1,
       "null handle (fmt)");
     # A bit depth with no format mapping fails before any ioctl.
-    var fake = alloc(32);
-    memset(fake, 0, 32);
-    store64(fake, 0 - 1);
+    var fake = _audio_handle_new(0 - 1);
     assert_eq(audio_set_params_full(fake, 48000, 2, 12, 0, 0), 0 - 1,
       "12-bit has no AlsaFormat");
     # And a format with no bit-width mapping is rejected by the fmt form.
@@ -3112,8 +3131,7 @@ fn test_resume_needs_prepare_by_state() {
 # R1-02: the state probe keeps -1 for an unreadable handle.
 fn test_state_probe_on_unreadable_handles() {
     assert_eq(_vani_state_probe(0), 0 - 1, "null handle → -1");
-    var h = alloc(32);
-    store64(h, 0 - 1);
+    var h = _audio_handle_new(0 - 1);
     assert_eq(_audio_status_state(h), 0 - 1, "closed handle (fd -1) → -1, no ioctl");
     assert_eq(_vani_state_probe(h), 0 - 1, "closed handle probes -1");
     assert_eq(audio_get_state(h), 0 - 1, "audio_get_state keeps its -1 contract");
@@ -3164,11 +3182,7 @@ fn test_open_keeps_errno_and_names_busy() {
 fn test_close_marks_minus_one() {
     var fd = sys_open("/dev/null", 1, 0);
     assert(fd >= 0, "open /dev/null");
-    var h = alloc(32);
-    store64(h, fd);
-    store64(h + 8, 0);
-    store64(h + 16, 0);
-    store64(h + 24, 0);
+    var h = _audio_handle_new(fd);
     assert_eq(audio_close(h), 0, "close");
     assert_eq(audio_fd(h), 0 - 1, "closed handle holds -1");
     assert(sys_fcntl(fd, AUDIO_F_GETFL, 0) < 0, "the descriptor was released");
@@ -3177,11 +3191,7 @@ fn test_close_marks_minus_one() {
     if (saved >= 0) { sys_close(0); }
     var z = sys_open("/dev/null", 2, 0);
     assert_eq(z, 0, "with fd 0 free, open() returns 0");
-    var h0 = alloc(32);
-    store64(h0, z);
-    store64(h0 + 8, 0);
-    store64(h0 + 16, 0);
-    store64(h0 + 24, 0);
+    var h0 = _audio_handle_new(z);
     audio_close(h0);
     assert(sys_fcntl(0, AUDIO_F_GETFL, 0) < 0, "a PCM on fd 0 is really closed");
     assert_eq(audio_fd(h0), 0 - 1, "and marked -1");
@@ -3204,11 +3214,8 @@ fn test_close_marks_minus_one() {
 }
 
 fn _fake_handle(rate, channels, bits): i64 {
-    var h = alloc(32);
-    store64(h, 0 - 1);
-    store64(h + 8, rate);
-    store64(h + 16, channels);
-    store64(h + 24, bits);
+    var h = _audio_handle_new(0 - 1);
+    _audio_handle_set(h, rate, channels, bits, _alsa_format_for_bits(bits));
     return h;
 }
 
@@ -3335,6 +3342,8 @@ fn test_agnos_fmt_word() {
     assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S16_BE, 2), 0 - 1, "S16_BE refused (was 0x1002)");
     assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_U8, 2), 0 - 1, "U8 refused");
     assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_FLOAT_LE, 2), 0 - 1, "FLOAT_LE refused");
+    assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S24_3LE, 2), 0 - 1,
+      "S24_3LE refused (the word would name S24_LE)");
     assert_eq(_audio_agnos_fmt_word(99, 2), 0 - 1, "unknown format refused");
     assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S16_LE, 0), 0 - 1, "0 channels refused");
     assert_eq(_audio_agnos_fmt_word(SND_PCM_FORMAT_S16_LE, 255), 0x10FF, "255 channels fit");
@@ -3357,6 +3366,13 @@ fn test_write_bytes_s24_stride_at_call_site() {
     var z = _fake_handle(48000, 0, 16);
     assert_eq(audio_write_bytes(z, 0, 1024), 0 - 1, "0 channels: refused, no divide by zero");
     assert_eq(audio_write_bytes(h, 0, 0 - 1), 0 - 1, "a negative byte count: -1, not a 0-frame write");
+    # The same 24 bits packed: 6 bytes are one stereo frame.
+    var p = _audio_handle_new(0 - 1);
+    _audio_handle_set(p, 48000, 2, 24, SND_PCM_FORMAT_S24_3LE);
+    assert(audio_write_bytes(p, 0, 6 * AUDIO_FRAMES_MAX) != 0 - 1,
+      "S24_3LE: 6 * MAX bytes = MAX frames reach the ioctl");
+    assert_eq(audio_write_bytes(p, 0, 6 * AUDIO_FRAMES_MAX + 6), 0 - 1,
+      "one frame more is refused by the cap (a 4-byte stride would let it through)");
     return 0;
 }
 
@@ -3465,8 +3481,7 @@ fn test_ring_refuses_kernel_format_mismatch() {
     var d = _test_bad_fd_device();
     store64(d + 24, vani_format_default());        # 4 bytes / frame
     var h = vani_audio_handle(d);
-    store64(h + 16, 1);
-    store64(h + 24, 16);                           # kernel: 2 bytes / frame
+    _audio_handle_set(h, 48000, 1, 16, SND_PCM_FORMAT_S16_LE);   # kernel: 2 bytes / frame
     assert_eq(_vani_device_kernel_bpf(d), 2, "kernel bpf from the raw cache");
     var rb = vani_ring_new(1024);
     vani_ring_write(rb, alloc(64), 64);
@@ -3477,16 +3492,17 @@ fn test_ring_refuses_kernel_format_mismatch() {
     var dc = _test_bad_fd_device_dir(VANI_CAPTURE);
     store64(dc + 24, vani_format_default());
     var hc = vani_audio_handle(dc);
-    store64(hc + 16, 2);
-    store64(hc + 24, 32);                          # kernel: 8 bytes / frame
+    _audio_handle_set(hc, 48000, 2, 32, SND_PCM_FORMAT_S32_LE);  # kernel: 8 bytes / frame
     var rb2 = vani_ring_new(1024);
     var t2, e2 = vani_record_to_ring(dc, rb2, 16);
     assert_eq(vani_err_code(e2), VANI_ERR_FORMAT_UNSUPPORTED, "capture mismatch refused");
     store64(h + 16, 2);                            # agree again
     var t3, e3 = vani_play_from_ring(d, rb);
     assert_eq(vani_err_code(e3), VANI_ERR_WRITE, "agreeing caches reach the device");
-    store64(h + 24, 24);
+    _audio_handle_set(h, 48000, 2, 24, SND_PCM_FORMAT_S24_LE);
     assert_eq(_vani_device_kernel_bpf(d), 8, "S24_LE stereo is 8 bytes / frame");
+    _audio_handle_set(h, 48000, 2, 24, SND_PCM_FORMAT_S24_3LE);
+    assert_eq(_vani_device_kernel_bpf(d), 6, "S24_3LE stereo is 6 bytes / frame");
     return 0;
 }
 
@@ -3574,10 +3590,22 @@ fn test_negotiate_format_pick_gate_and_ladder() {
     var fm = SNDRV_PCM_HW_PARAM_FORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK;
     var w0 = hwp + _hwp_mask_off(fm);
     memset(hwp, 0, HWP_SIZE);
-    store32(w0 + 4, 1);                             # bit 32 (S24_3LE): not programmable
+    store32(w0 + 4, 2);                             # bit 33 (S24_3BE): not programmable
     store32(w0, 4);                                 # bit 2 (S16_LE)
-    assert_eq(_negotiate_format_pick(hwp, 32), SND_PCM_FORMAT_S16_LE,
-      "an unprogrammable preference walks instead (was 32)");
+    assert_eq(_negotiate_format_pick(hwp, 33), SND_PCM_FORMAT_S16_LE,
+      "an unprogrammable preference walks instead (was 33)");
+    # S24_3LE (bit 32, 1.3.6) is the last rung: taken when asked for or
+    # when nothing else is offered, never in place of an older pick.
+    memset(hwp, 0, HWP_SIZE);
+    store32(w0 + 4, 1);
+    assert_eq(_negotiate_format_pick(hwp, 99), SND_PCM_FORMAT_S24_3LE, "S24_3LE when it is all there is");
+    store32(w0, 2);                                 # + U8
+    assert_eq(_negotiate_format_pick(hwp, 99), SND_PCM_FORMAT_U8, "U8 over S24_3LE, as before");
+    store32(w0, 4);                                 # S16_LE + S24_3LE
+    assert_eq(_negotiate_format_pick(hwp, SND_PCM_FORMAT_FLOAT_LE), SND_PCM_FORMAT_S16_LE,
+      "S16 over S24_3LE, as before");
+    assert_eq(_negotiate_format_pick(hwp, SND_PCM_FORMAT_S24_3LE), SND_PCM_FORMAT_S24_3LE,
+      "S24_3LE when it is preferred");
     memset(hwp, 0, HWP_SIZE);
     store32(w0 + 12, 0xFFFFFFFF);                   # bits 96..127: never refined by the kernel
     assert_eq(_negotiate_format_pick(hwp, 100), 0 - 1, "bits >= 64 are never picked");
@@ -4339,7 +4367,7 @@ fn main() {
     test_pcm_status_layout();
     test_mixer_elem_count_bound();
     test_ring_new_rejects_bad_capacity();
-    test_alsa_phys_bytes_for_bits();
+    test_alsa_phys_bytes_for_format();
     test_phys_width_agrees_with_format_layer();
     test_format_for_bits_is_lossy();
     test_format_for_bits_defaults_round_trip();

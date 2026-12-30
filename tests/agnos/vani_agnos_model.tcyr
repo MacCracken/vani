@@ -50,6 +50,9 @@ fn test_agnos_word_in_the_arm() {
     var c0 = _mk_cfg_calls;
     assert_eq(audio_set_params_fmt(h, 48000, 2, SND_PCM_FORMAT_S16_BE, 0, 0), 0 - 1, "S16_BE refused");
     assert_eq(_mk_cfg_calls, c0, "S16_BE never reached snd_config");
+    assert_eq(audio_set_params_fmt(h, 48000, 2, SND_PCM_FORMAT_S24_3LE, 0, 0), 0 - 1, "S24_3LE refused");
+    assert_eq(_mk_cfg_calls, c0, "S24_3LE never reached snd_config: the word would have said S24_LE");
+    assert_eq(_audio_handle_format(h), 0 - 1, "and the handle holds no format");
     assert_eq(audio_set_params(h, 48000, 65538, 16), 0 - 1, "65538 channels refused");
     assert_eq(audio_set_params(h, 48000, 4098, 16), 0 - 1, "4098 channels refused");
     assert_eq(audio_set_params(h, 48000, 2, 16), 0, "48000 / 2 / 16 configures");
@@ -57,6 +60,7 @@ fn test_agnos_word_in_the_arm() {
     assert_eq(audio_rate(h), 48000, "rate cached");
     assert_eq(audio_channels(h), 2, "channels cached");
     assert_eq(audio_bit_depth(h), 16, "depth cached");
+    assert_eq(_audio_handle_format(h), SND_PCM_FORMAT_S16_LE, "format cached");
     audio_close(h);
     return 0;
 }
@@ -71,6 +75,7 @@ fn test_agnos_can_set_asks_the_kernel() {
     assert_eq(audio_can_set_params(h, 48000, 4098, 16), 0, "4098 channels: no");
     assert_eq(audio_can_set_params(h, 48000, 2, 16), 1, "48000 / 2 / 16: yes");
     assert_eq(_audio_can_set_params_fmt(h, 48000, 2, SND_PCM_FORMAT_S16_BE), 0, "S16_BE: no");
+    assert_eq(_audio_can_set_params_fmt(h, 48000, 2, SND_PCM_FORMAT_S24_3LE), 0, "S24_3LE: no");
     assert_eq(audio_set_params(h, 44100, 2, 16) == 0, audio_can_set_params(h, 44100, 2, 16) == 1,
       "can_set agrees with set_params (44100)");
     assert_eq(audio_set_params(h, 48000, 2, 16) == 0, audio_can_set_params(h, 48000, 2, 16) == 1,

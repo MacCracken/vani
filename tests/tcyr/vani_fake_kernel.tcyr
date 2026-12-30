@@ -38,7 +38,7 @@ var _fk_script_len = 0;
 var _fk_script_pos = 0;
 var _fk_last_buf = 0;         # buf / frames of the last transfer
 var _fk_last_frames = 0;
-var _fk_bpf = 4;              # bytes per frame the fake copies
+var _fk_bpf = 4;              # bytes per frame the fake copies: HW_PARAMS sets it
 var _fk_copy = 1;             # 0: move no bytes (for huge counts)
 var _fk_log = 0;              # bytes WRITEI took, in order
 var _fk_log_len = 0;
@@ -48,6 +48,7 @@ var _fk_read_extra = 0;       # READI reports this many frames more than asked
 var _fk_hwp_err = 0;          # nonzero: HW_PARAMS answers this errno
 var _fk_hwp_state_after = 0 - 1;  # state a failed HW_PARAMS leaves (-1 = unchanged)
 var _fk_hwp_calls = 0;
+var _fk_hwp_fmt = 0 - 1;      # the one format the last HW_PARAMS asked for
 var _fk_last_period = 0;      # PERIOD_SIZE / BUFFER_SIZE min of the last HW_PARAMS
 var _fk_last_buffer = 0;
 var _fk_sw_calls = 0;
@@ -59,6 +60,7 @@ var _fk_sw_avail = 0;
 # step rule, and a rate LIST (refined to its hull, as snd_interval_list).
 var _fk_dev_access = 8;       # bit 3 = RW_INTERLEAVED
 var _fk_dev_fmts = 1028;      # bit 2 S16_LE | bit 10 S32_LE
+var _fk_dev_fmts_hi = 0;      # formats 32..63: bit 0 is S24_3LE
 var _fk_cmin = 1;
 var _fk_cmax = 8;
 var _fk_cstep = 1;
@@ -93,11 +95,13 @@ fn _fk_reset(): i64 {
     _fk_hwp_err = 0;
     _fk_hwp_state_after = 0 - 1;
     _fk_hwp_calls = 0;
+    _fk_hwp_fmt = 0 - 1;
     _fk_last_period = 0;
     _fk_last_buffer = 0;
     _fk_sw_calls = 0;
     _fk_dev_access = 8;
     _fk_dev_fmts = 1028;
+    _fk_dev_fmts_hi = 0;
     _fk_cmin = 1;
     _fk_cmax = 8;
     _fk_cstep = 1;
@@ -166,6 +170,42 @@ fn _fk_iset(hwp, slot, lo, hi): i64 {
     return 0;
 }
 
+# The stored width of a format in bytes, from the kernel's own table
+# (pcm_formats[].phys in sound/core/pcm_misc.c), not from vani's: the
+# fake must not share a mistake with what it checks.
+fn _fk_phys(fmt): i64 {
+    if (fmt <= 1)  { return 1; }       # S8, U8
+    if (fmt <= 5)  { return 2; }       # S16 / U16, LE and BE
+    if (fmt <= 15) { return 4; }       # S24 / U24 in 4 bytes, S32, U32, FLOAT
+    if (fmt <= 17) { return 8; }       # FLOAT64
+    if (fmt >= 32) {
+        if (fmt <= 43) { return 3; }   # the packed S24 / S20 / S18 formats
+    }
+    return 0;
+}
+
+# HW_PARAMS takes one format the card has, or answers -EINVAL. The bytes
+# per frame of every later transfer follow from it.
+fn _fk_take_format(hwp): i64 {
+    var fm = hwp + _hwp_mask_off(1);
+    var w0 = load32(fm) & _fk_dev_fmts;
+    var w1 = load32(fm + 4) & _fk_dev_fmts_hi;
+    if ((w0 | w1) == 0) { return 0 - 22; }
+    var f = 0;
+    if (w0 == 0) {
+        f = 32;
+        w0 = w1;
+    }
+    while ((w0 & 1) == 0) {
+        w0 = w0 >> 1;
+        f = f + 1;
+    }
+    _fk_hwp_fmt = f;
+    var cs = SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+    _fk_bpf = _fk_phys(f) * _fk_ilo(hwp, cs);
+    return 0;
+}
+
 fn _fk_refine(hwp): i64 {
     _fk_refine_calls = _fk_refine_calls + 1;
     if (_fk_refine_calls == _fk_refine_fail_at) { return _fk_refine_fail_errno; }
@@ -176,8 +216,8 @@ fn _fk_refine(hwp): i64 {
     store32(am + 4, 0);
     if (load32(am) == 0) { return 0 - 22; }
     store32(fm, load32(fm) & _fk_dev_fmts);
-    store32(fm + 4, 0);
-    if (load32(fm) == 0) { return 0 - 22; }
+    store32(fm + 4, load32(fm + 4) & _fk_dev_fmts_hi);
+    if ((load32(fm) | load32(fm + 4)) == 0) { return 0 - 22; }
     var cs = SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
     var rs = SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
     var clo = _fk_ilo(hwp, cs);
@@ -354,6 +394,11 @@ fn _audio_ioctl(fd, request, argp): i64 {
         if (_fk_hwp_err != 0) {
             if (_fk_hwp_state_after >= 0) { _fk_state = _fk_hwp_state_after; }
             return _fk_hwp_err;
+        }
+        var fr = _fk_take_format(argp);
+        if (fr < 0) {
+            _fk_state = SND_PCM_STATE_OPEN;
+            return fr;
         }
         _fk_state = SND_PCM_STATE_SETUP;
         return 0;
@@ -707,6 +752,165 @@ fn test_fk_negotiate_walk() {
     return 0;
 }
 
+# ================================================================
+# Three-byte samples: a card that offers S24_3LE and nothing else (1.3.6)
+# ================================================================
+# What a USB device with packed 24-bit samples looks like to the kernel.
+# Through 1.3.5 negotiate answered FORMAT_UNSUPPORTED for it. The frame is
+# 3 bytes a channel, so it fits no power-of-two ring evenly: a run that
+# wraps does so in the middle of a frame.
+
+fn _fk_packed_card(channels): i64 {
+    _fk_reset();
+    _fk_dev_fmts = 0;
+    _fk_dev_fmts_hi = 1;
+    _fk_cmin = channels;
+    _fk_cmax = channels;
+    store64(_fk_rates, 44100);
+    store64(_fk_rates + 8, 48000);
+    _fk_nrates = 2;
+    return 0;
+}
+
+# `n` bytes at `p` that count up from `first`.
+fn _fk_counts_up(p, first, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load8(p + i) != ((first + i) & 255)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn test_fk_packed_24_capture() {
+    _fk_packed_card(1);
+    var d = _fk_dev(VANI_CAPTURE);
+    var h = vani_audio_handle(d);
+    var t0, f = vani_format_negotiate(d, vani_format_default());
+    assert_eq(is_ok(t0), 1, "a microphone with 3-byte samples only is negotiated");
+    assert_eq(vani_format_alsa(f), SND_PCM_FORMAT_S24_3LE, "as S24_3LE");
+    assert_eq(vani_format_bit_depth(f), 24, "24 bits");
+    assert_eq(vani_format_channels(f), 1, "its one channel");
+    assert_eq(vani_bytes_per_frame(f), 3, "3 bytes a frame");
+    var yes: bool = vani_format_is_supported(d, f);
+    assert(yes, "is_supported agrees");
+    var s24 = vani_format_new(48000, 1, 24, SND_PCM_FORMAT_S24_LE);
+    var no: bool = vani_format_is_supported(d, s24);
+    assert(!no, "and says no to the 4-byte S24_LE");
+    var t1, r1 = vani_configure(d, f);
+    assert_eq(is_ok(t1), 1, "it configures");
+    assert_eq(_fk_hwp_fmt, 32, "the kernel was asked for format 32");
+    assert_eq(audio_bit_depth(h), 24, "the raw handle says 24 bits");
+    vani_prepare(d);
+
+    # vani_record: 8 frames are 24 bytes, and nothing past them.
+    var buf = alloc(64);
+    memset(buf, 170, 64);
+    var t2, n2 = vani_record(d, buf, 8);
+    assert_eq(n2, 8, "vani_record reads 8 frames");
+    assert_eq(_fk_counts_up(buf, 0, 24), 1, "24 bytes, as the device sent them");
+    assert_eq(load8(buf + 24), 170, "and not one more");
+
+    # A ring of 64 bytes: 21 whole frames, one byte over.
+    var rb = vani_ring_new(64);
+    var t3, n3 = vani_record_to_ring(d, rb, 20);
+    assert_eq(is_ok(t3), 1, "record_to_ring takes the format");
+    assert_eq(n3, 20, "20 frames");
+    assert_eq(vani_ring_used(rb), 60, "60 bytes");
+    var t4, n4 = vani_record_to_ring(d, rb, 2);
+    assert_eq(n4, 1, "only one more whole frame fits");
+    var out = alloc(256);
+    vani_ring_read(rb, out, 63);
+    assert_eq(_fk_counts_up(out, 24, 63), 1, "all 63 bytes in order");
+    # The write position is 63 now: the next frame wraps after one byte.
+    var t5, n5 = vani_record_to_ring(d, rb, 4);
+    assert_eq(n5, 4, "a frame that wraps around the ring's end");
+    assert(load64(d + 48) != 0, "went through the scratch");
+    vani_ring_read(rb, out, 12);
+    assert_eq(_fk_counts_up(out, 87, 12), 1, "and arrives whole");
+
+    # No conversion: a format of another size is refused, not adapted.
+    var t6, e6 = vani_configure(d, s24);
+    assert_eq(is_ok(t6), 0, "S24_LE on this card: refused");
+    assert_eq(vani_err_code(e6), VANI_ERR_HW_PARAMS, "by HW_PARAMS");
+    assert_eq(_audio_handle_format(h), 0 - 1, "and the handle holds no format");
+    vani_close(d);
+    return 0;
+}
+
+fn test_fk_packed_24_playback() {
+    _fk_packed_card(2);
+    var d = _fk_dev(VANI_PLAYBACK);
+    var h = vani_audio_handle(d);
+    var t0, f = vani_format_negotiate(d, vani_format_default());
+    assert_eq(vani_format_alsa(f), SND_PCM_FORMAT_S24_3LE, "playback: S24_3LE");
+    assert_eq(vani_bytes_per_frame(f), 6, "stereo: 6 bytes a frame");
+    var t1, r1 = vani_configure_low_latency(d, f);
+    assert_eq(is_ok(t1), 1, "the low-latency preset configures");
+    assert_eq(_fk_last_period, 512, "480 frames become 512: 3072 bytes, a multiple of 128");
+    vani_prepare(d);
+    var src = alloc(64);
+    var i = 0;
+    while (i < 64) {
+        store8(src + i, i);
+        i = i + 1;
+    }
+    var t2, n2 = vani_play(d, src, 8);
+    assert_eq(n2, 8, "vani_play writes 8 frames");
+    assert_eq(_fk_log_len, 48, "48 bytes reach the kernel");
+    assert_eq(_fk_counts_up(_fk_log, 0, 48), 1, "as they were given");
+    _fk_log_len = 0;
+    assert_eq(audio_write_bytes(h, src, 50), 8, "audio_write_bytes: 50 bytes are 8 frames");
+    assert_eq(_fk_log_len, 48, "and 48 bytes");
+
+    # Through a ring: a short write takes 6 bytes a frame, and a run that
+    # wraps in the middle of a frame is written whole.
+    var rb = vani_ring_new(64);
+    vani_ring_write(rb, src, 60);
+    _fk_script_set(1, 9, 0 - 1, 0, 0 - 1, 0, 0 - 1);
+    var t3, n3 = vani_play_from_ring(d, rb);
+    assert_eq(n3, 9, "a short write of 9 frames");
+    assert_eq(vani_ring_used(rb), 6, "consumes 54 bytes");
+    vani_ring_write(rb, src, 30);      # used 36, from byte 54: 10 at the end, 26 at the start
+    _fk_log_len = 0;
+    var t4, n4 = vani_play_from_ring(d, rb);
+    assert_eq(n4, 6, "the wrapping run: 6 frames");
+    assert_eq(_fk_counts_up(_fk_log, 54, 6), 1, "the frame that was left");
+    assert_eq(_fk_counts_up(_fk_log + 6, 0, 30), 1, "then the new ones, in order");
+
+    # The two 24-bit formats differ in size only. A HW_PARAMS behind the
+    # VaniFormat's back that swaps one for the other must stop the ring.
+    _fk_dev_fmts = 64;                 # the card has S24_LE too
+    assert_eq(audio_set_params(h, 48000, 2, 24), 0, "raw 24-bit: S24_LE");
+    assert_eq(_fk_hwp_fmt, 6, "format 6");
+    vani_ring_write(rb, src, 24);
+    var t5, e5 = vani_play_from_ring(d, rb);
+    assert_eq(is_ok(t5), 0, "8-byte frames under a 6-byte VaniFormat: refused");
+    assert_eq(vani_err_code(e5), VANI_ERR_FORMAT_UNSUPPORTED, "FORMAT_UNSUPPORTED");
+    assert_eq(vani_ring_used(rb), 24, "with nothing consumed");
+    vani_close(d);
+    return 0;
+}
+
+# A card that worked before 1.3.6 gets the format it got.
+fn test_fk_packed_24_is_the_last_choice() {
+    _fk_reset();
+    _fk_dev_fmts = 4;                  # S16_LE, and S24_3LE beside it
+    _fk_dev_fmts_hi = 1;
+    var d = _fk_dev(VANI_CAPTURE);
+    var fl = vani_format_new(48000, 2, 32, SND_PCM_FORMAT_FLOAT_LE);
+    var t1, f1 = vani_format_negotiate(d, fl);
+    assert_eq(vani_format_alsa(f1), SND_PCM_FORMAT_S16_LE, "S16_LE and S24_3LE offered, neither asked for: S16_LE");
+    var p24 = vani_format_new(48000, 2, 24, SND_PCM_FORMAT_S24_3LE);
+    var t2, f2 = vani_format_negotiate(d, p24);
+    assert_eq(vani_format_alsa(f2), SND_PCM_FORMAT_S24_3LE, "asked for: S24_3LE");
+    _fk_dev_fmts = 68;                 # S16_LE + S24_LE
+    var t3, f3 = vani_format_negotiate(d, fl);
+    assert_eq(vani_format_alsa(f3), SND_PCM_FORMAT_S24_LE, "S24_LE goes before it too");
+    vani_close(d);
+    return 0;
+}
+
 # 1.3.3: the device answers, the VaniFormat cannot be allocated.
 fn test_fk_negotiate_alloc_refused() {
     _fk_reset();
@@ -955,6 +1159,10 @@ fn main() {
     test_fk_is_supported_asks_exact_format();
     test_fk_negotiate_walk();
     test_fk_negotiate_alloc_refused();
+    test_group("fake kernel: three-byte samples");
+    test_fk_packed_24_capture();
+    test_fk_packed_24_playback();
+    test_fk_packed_24_is_the_last_choice();
     test_group("fake kernel: mixer");
     test_fk_mixer_volume_end_to_end();
     test_fk_mixer_mute_end_to_end();
