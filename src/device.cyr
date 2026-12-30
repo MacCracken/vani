@@ -262,6 +262,23 @@ fn vani_card(d): i64 { return load64(d + 8); }
 fn vani_device_id(d): i64 { return load64(d + 16); }
 fn vani_format_get(d): i64 { return load64(d + 24); }
 fn vani_direction(d): i64 { return load64(d + 32); }
+
+# The period and the buffer the device runs with, in frames (1.3.6). They
+# are read from the kernel's answer to the last successful configure, so
+# they are the sizes it settled on, whether or not any were asked for;
+# the numbers of /proc/asound/card*/pcm*/sub*/hw_params. 0 on a null,
+# closed or unconfigured device, and on agnos, whose kernel owns both and
+# reports neither. One period is what the device moves between two
+# wake-ups; period / rate is its length in seconds, and buffer / rate the
+# longest a write can wait to be heard.
+fn vani_period_frames(d): i64 {
+    return _audio_handle_period(vani_audio_handle(d));
+}
+
+fn vani_buffer_frames(d): i64 {
+    return _audio_handle_buffer(vani_audio_handle(d));
+}
+
 fn vani_xrun_count(d): i64 { return load64(d + 40); }
 
 fn vani_xrun_inc(d): i64 {
@@ -277,6 +294,7 @@ fn vani_xrun_inc(d): i64 {
 # kernel's fixed rule — the smallest period, then the largest buffer;
 # see audio_set_params_fmt — so pass explicit sizes to
 # vani_configure_buffered, or use a latency preset, to choose them.
+# vani_period_frames and vani_buffer_frames say what came out.
 #
 # A refused configure leaves the device in one of two states, and
 # vani mirrors the kernel: a refusal before the ioctl (bad arguments) or

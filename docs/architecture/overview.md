@@ -79,6 +79,13 @@ Configurable ring buffer size trades latency for reliability:
 `vani_ms_to_frames(fmt, ms)` + `vani_frames_to_bytes(fmt, frames)`
 compose to size the ring at a target latency for a given format.
 
+The kernel's own ring behind it has a size too. `vani_configure` leaves
+it to the kernel, which takes the smallest period the card has and then
+the largest buffer of such periods; `vani_configure_buffered` and the
+presets ask for sizes. Either way `vani_period_frames(d)` and
+`vani_buffer_frames(d)` say what the device runs with, read from the
+kernel's answer (1.3.6).
+
 ## XRUN recovery
 
 A transfer cut short — by an XRUN, a signal or a stop — returns the

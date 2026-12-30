@@ -216,6 +216,8 @@ fn test_agnos_vani_level() {
     assert_eq(is_ok(dt), 1, "vani_open_playback");
     var ct, cv = vani_configure(d, vani_format_default());
     assert_eq(is_ok(ct), 1, "vani_configure default");
+    assert_eq(vani_period_frames(d), 0, "agnos reports no period");
+    assert_eq(vani_buffer_frames(d), 0, "and no buffer");
     var s1: bool = vani_format_is_supported(d, vani_format_default());
     var s2: bool = vani_format_is_supported(d, vani_format_cd());
     assert(s1, "default: supported");

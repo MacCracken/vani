@@ -808,7 +808,7 @@ fn _audio_open_pcm(path, acc_mode): i64 {
 # ================================================================
 # Audio device handle
 # ================================================================
-# Layout (40 bytes; 32 through 1.3.5):
+# Layout (56 bytes; 32 through 1.3.5):
 #   +0  fd          file descriptor (agnos: stream slot); -1 once closed
 #   +8  rate        sample rate      | 0 until a configure succeeds, and
 #   +16 channels    channel count    | again after a failed configure the
@@ -816,15 +816,25 @@ fn _audio_open_pcm(path, acc_mode): i64 {
 #   +32 format      the AlsaFormat of that configure; -1 while there is
 #                   none (0 is S8). It says how many bytes a sample takes,
 #                   which the bit depth alone does not (S24_LE / S24_3LE)
+#   +40 period      frames, as the kernel settled them in its HW_PARAMS
+#   +48 buffer      answer; 0 while unconfigured, and always on agnos,
+#                   whose kernel owns both and reports neither
 
 # Write the whole configuration at once, so no field is left behind.
-# `fmt` -1 with zeros is "unconfigured". Private.
-fn _audio_handle_set(dev, rate, channels, bit_depth, fmt): i64 {
+# Private.
+fn _audio_handle_set(dev, rate, channels, bit_depth, fmt, period_frames, buffer_frames): i64 {
     store64(dev + 8, rate);
     store64(dev + 16, channels);
     store64(dev + 24, bit_depth);
     store64(dev + 32, fmt);
+    store64(dev + 40, period_frames);
+    store64(dev + 48, buffer_frames);
     return 0;
+}
+
+# "Nothing is configured". Private.
+fn _audio_handle_clear(dev): i64 {
+    return _audio_handle_set(dev, 0, 0, 0, 0 - 1, 0, 0);
 }
 
 # The configured AlsaFormat, or -1 (no handle, not configured). Private.
@@ -833,13 +843,26 @@ fn _audio_handle_format(dev): i64 {
     return load64(dev + 32);
 }
 
+# The period and the buffer the kernel settled, in frames; 0 when there is
+# no handle or it is not configured. Read by vani_period_frames and
+# vani_buffer_frames (src/device.cyr). Private.
+fn _audio_handle_period(dev): i64 {
+    if (dev == 0) { return 0; }
+    return load64(dev + 40);
+}
+
+fn _audio_handle_buffer(dev): i64 {
+    if (dev == 0) { return 0; }
+    return load64(dev + 48);
+}
+
 # Wrap an open PCM descriptor (agnos: a stream slot) in a fresh handle.
 # If the handle cannot be allocated (heap exhausted) the descriptor is
 # released first — it would otherwise hold the PCM busy until exit — and
 # -12 (ENOMEM) comes back. Through 1.3.0 both opens stored through the
 # unchecked allocation. Private.
 fn _audio_handle_new(fd): i64 {
-    var dev = alloc(40);
+    var dev = alloc(56);
     if (dev == 0) {
         #ifdef CYRIUS_TARGET_AGNOS
         sys_snd_close(fd);
@@ -849,7 +872,7 @@ fn _audio_handle_new(fd): i64 {
         return 0 - 12;
     }
     store64(dev, fd);
-    _audio_handle_set(dev, 0, 0, 0, 0 - 1);
+    _audio_handle_clear(dev);
     return dev;
 }
 
@@ -991,8 +1014,9 @@ fn _audio_hw_params_dropped(st): bool {
 # the SMALLEST period time and then the LARGEST buffer. On an HDA codec
 # that is a 128-byte period — 32 frames of S16 stereo, ~1500 wakeups a
 # second at 48 kHz — in a buffer of up to 32 periods. Pass explicit sizes
-# (or use the latency presets in device.cyr) to choose. A negative size
-# is refused. (Through 1.3.0 this header called the kernel's pick "the
+# (or use the latency presets in device.cyr) to choose; what the kernel
+# settled on, vani_period_frames and vani_buffer_frames say (1.3.6). A
+# negative size is refused. (Through 1.3.0 this header called the kernel's pick "the
 # right behaviour" and named an audio_set_period / audio_set_buffer that
 # never existed.)
 #
@@ -1066,10 +1090,10 @@ fn audio_set_params_fmt(dev, rate, channels, alsa_fmt, period_frames, buffer_fra
         # back to OPEN (an HDA codec refuses S16_BE that way), so the
         # agnos writes answer -EBADFD rather than send a buffer laid out
         # for a shape the kernel did not take.
-        _audio_handle_set(dev, 0, 0, 0, 0 - 1);
+        _audio_handle_clear(dev);
         return ar;
     }
-    _audio_handle_set(dev, rate, channels, bit_depth, alsa_fmt);
+    _audio_handle_set(dev, rate, channels, bit_depth, alsa_fmt, 0, 0);
     return 0;
     #else
     var hwp[608];
@@ -1135,13 +1159,23 @@ fn audio_set_params_fmt(dev, rate, channels, alsa_fmt, period_frames, buffer_fra
         # One STATUS, on the failure path only: did the kernel drop the
         # configuration this handle caches?
         if (_audio_hw_params_dropped(audio_get_state(dev))) {
-            _audio_handle_set(dev, 0, 0, 0, 0 - 1);
+            _audio_handle_clear(dev);
         }
         return r;
     }
 
-    # Cache the negotiated params on the handle for later queries.
-    _audio_handle_set(dev, rate, channels, bit_depth, alsa_fmt);
+    # Cache the negotiated params on the handle for later queries. The
+    # kernel wrote its answer back into the struct, every interval down to
+    # the value it runs with. Period and buffer are read from there and not
+    # from the arguments, which may have been 0 ("any"). The lower end of
+    # each interval: that is what the kernel itself takes
+    # (params_period_size / params_buffer_size in include/sound/pcm.h) and
+    # what /proc/asound/card*/pcm*/sub*/hw_params prints.
+    _audio_handle_set(dev, rate, channels, bit_depth, alsa_fmt,
+      _hwp_interval_min(&hwp,
+        SNDRV_PCM_HW_PARAM_PERIOD_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL),
+      _hwp_interval_min(&hwp,
+        SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL));
     return 0;
     #endif
 }
@@ -1426,7 +1460,7 @@ fn audio_drop(dev): i64 {
           _alsa_format_for_bits(load64(dev + 24)), load64(dev + 16));
         var dr = sys_snd_config(dnew, load64(dev + 8), dcfg);
         if (dr < 0) {
-            _audio_handle_set(dev, 0, 0, 0, 0 - 1);
+            _audio_handle_clear(dev);
             return dr;
         }
     }
