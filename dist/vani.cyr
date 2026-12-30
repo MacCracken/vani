@@ -189,9 +189,10 @@ enum AlsaFormat {
     SND_PCM_FORMAT_S24_LE   = 6;
     SND_PCM_FORMAT_S32_LE   = 10;
     SND_PCM_FORMAT_FLOAT_LE = 14;
-    # 24 bits in 3 bytes, no padding (1.3.6). The one 24-bit format the
-    # kernel offers for a USB-audio device that packs its samples;
-    # S24_LE above is 24 bits in the low 3 bytes of a 4-byte slot.
+    # 24 bits in 3 bytes, no padding (1.3.6). The format the kernel
+    # offers for a USB-audio device that packs its samples (three old
+    # M-Audio ones are S24_3BE = 33, which vani does not name). S24_LE
+    # above is 24 bits in the low 3 bytes of a 4-byte slot.
     SND_PCM_FORMAT_S24_3LE  = 32;
 }
 

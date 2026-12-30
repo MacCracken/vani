@@ -12,20 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Three-byte 24-bit samples, mixer controls that share a name, and the period and buffer that a device
 really runs with. The pin moves to cyrius 6.8.7. **Patch** — nine public fns are new, none is removed or
 changed (API snapshots 109 → **118** full, 25 core). A program that uses none of them does what it did,
-but for one case: on a device that has only packed 24-bit samples `vani_format_negotiate` answers a format
-now, where it answered an error. Both bundles keep their toolchain floors, full ≥ 6.7.19 and core ≥ 6.7.3.
+but for one case: a device that has packed 24-bit samples and none of `S32_LE`, `S24_LE`, `S16_LE`, `S8`
+and `U8`. There `vani_format_negotiate` answers `S24_3LE` now, where it answered an error unless the
+preferred format was one the device has. Both bundles keep their toolchain floors, full ≥ 6.7.19 and
+core ≥ 6.7.3.
 
 ### Added
 
 - **`SND_PCM_FORMAT_S24_3LE` (32): 24-bit samples in 3 bytes.** The kernel offers the packed samples of
-  a USB sound device in this format and in no other. vani did not know it, so `vani_format_negotiate`
-  answered `VANI_ERR_FORMAT_UNSUPPORTED` for a microphone that has only that. It is negotiated,
-  configured, played and recorded now, through `vani_play` / `vani_record` and through a ring.
+  a USB sound device in this format. vani did not know it, so `vani_format_negotiate` answered
+  `VANI_ERR_FORMAT_UNSUPPORTED` for a microphone that has only that. It is negotiated, configured,
+  played and recorded now, through `vani_play` / `vani_record` and through a ring. (Three old M-Audio
+  devices send packed samples big-endian, `S24_3BE`. vani does not know that one.)
   - A frame takes 3 bytes a channel, and a buffer holds exactly what the device sends. vani converts
     nothing. Use `vani_bytes_per_frame(fmt)` and never `bit_depth / 8` or the bit depth alone:
     `S24_LE` is 24 bits too, in 4 bytes.
-  - `vani_format_negotiate` takes it when it is asked for, or when the device offers nothing else that
-    vani knows. A device with `S16_LE` and `S24_3LE` still answers `S16_LE` when the preferred format is
+  - `vani_format_negotiate` takes it when it is asked for, or when the device offers none of `S32_LE`,
+    `S24_LE`, `S16_LE`, `S8` and `U8`. `FLOAT_LE` and `S16_BE` are still answered only when they are
+    asked for. A device with `S16_LE` and `S24_3LE` still answers `S16_LE` when the preferred format is
     neither, so no device gets another format than it got.
   - `vani_alsa_for(24, 1)`, `audio_set_params` and the other calls that take a bit depth still mean
     `S24_LE`. For the packed format use `vani_format_new(rate, channels, 24, SND_PCM_FORMAT_S24_3LE)`
