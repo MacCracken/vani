@@ -293,6 +293,56 @@ fn test_full_queue() {
     sys_unlink(path);
 }
 
+# The user of the next message on fd, as the kernel says it, or a negative
+# number when it says none. A server asks for it (SO_PASSCRED) as late as
+# this: after it accepted, and when the message may lie there already.
+fn t_user(fd): i64 {
+    var on[8];
+    store64(&on, 1);
+    sys_setsockopt(fd, 1, 16, &on, 4);
+    var buf = alloc(1000);
+    var iov[16];
+    store64(&iov, buf);
+    store64(&iov + 8, 1000);
+    var control[64];
+    memset(&control, 0, 64);
+    var msg[56];
+    memset(&msg, 0, 56);
+    store64(&msg + 16, &iov);
+    store64(&msg + 24, 1);
+    store64(&msg + 32, &control);
+    store64(&msg + 40, 64);
+    if (sys_recvmsg(fd, &msg, 0x40) != 296) { return 0 - 1; }       # AUTH and its head
+    if (load32(&control + 8) != 1) { return 0 - 2; }                # SOL_SOCKET
+    if (load32(&control + 12) != 2) { return 0 - 3; }               # SCM_CREDENTIALS
+    return load32(&control + 20);                                   # behind the process
+}
+
+# PulseAudio accepts first and asks for the credentials then. What is sent
+# between the two has none unless our socket has the same wish, and the
+# server refuses: met against PulseAudio 17, once in a few openings.
+fn test_credentials() {
+    test_group("who we are, which the socket says");
+    var path = t_path("/who");
+    _t_listener = t_listen(path, 8);
+    e_set(path, 0, 0);
+    var fd = _vpw_find(_t_now);
+    var far = sys_accept4(_t_listener, 0, 0, 0);
+    var s = _vpw_open_fd(fd, 48000, 2, 2, "a trial", 0, 0);
+    assert_eq(t_user(far), sys_geteuid(), "sent after the accept and before the server asked for it");
+    vani_pipewire_close(s);
+    sys_close(far);
+    fd = _vpw_find(_t_now);
+    s = _vpw_open_fd(fd, 48000, 2, 2, "a trial", 0, 0);
+    far = sys_accept4(_t_listener, 0, 0, 0);
+    assert_eq(t_user(far), sys_geteuid(), "sent before the accept");
+    vani_pipewire_close(s);
+    sys_close(far);
+    sys_close(_t_listener);
+    _t_listener = 0 - 1;
+    sys_unlink(path);
+}
+
 fn test_open() {
     test_group("vani_pipewire_open");
     var path = t_path("/open");
@@ -359,6 +409,7 @@ fn main(): i64 {
     test_long_paths();
     test_whose_folder();
     test_full_queue();
+    test_credentials();
     test_open();
     test_group("nothing is left behind");
     assert_eq(t_open_fds(), fds, "no descriptor");

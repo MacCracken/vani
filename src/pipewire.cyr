@@ -234,7 +234,8 @@ fn _vpw_asked(p: *_VpwStream, at, stage): i64 {
 }
 
 # No cookie goes out, only zeros in its place. The server takes the user
-# from the socket, and the cookie is a key to the user's sound server.
+# from the socket (_vpw_connect), and the cookie is a key to the user's
+# sound server.
 fn _vpw_say_auth(p: *_VpwStream): i64 {
     var at = _vpw_command(p, _vpw_begin(p), _VPW_C_AUTH);
     at = _vpw_put_zeros(_vpw_put32(at, _VPW_VERSION), 256);
@@ -413,7 +414,7 @@ fn _vpw_on_packet(p: *_VpwStream, at, len): i64 {
     if (cmd == _VPW_C_STARTED) { return _vpw_turn(p, 1); }
     if (cmd == _VPW_C_UNDERFLOW) {
         # PipeWire says it after a drain too, where it is no loss.
-        if (p.drained == 1 || p.drain_tag >= 0) { return 0; }
+        if (p.drained == 1 || p.drain_tag >= 0) { return _vpw_turn(p, 0); }
         p.xruns = p.xruns + 1;
         return _vpw_turn(p, 2);
     }
@@ -588,7 +589,15 @@ fn _vpw_connect(sa, len, until): i64 {
         var fd = sys_socket(1, 0x80801, 0);    # a stream, non-blocking, closed on exec
         if (fd < 0) { return VANI_PIPEWIRE_NO_MEMORY; }
         var r = sys_connect(fd, sa, len);
-        if (r == 0) { return fd; }
+        if (r == 0) {
+            # SO_PASSCRED: with everything that we send the kernel says who
+            # we are. Without it that is missing when PulseAudio has taken
+            # us in and has not asked for it yet, and it refuses us.
+            var on[8];
+            store64(&on, 1);
+            sys_setsockopt(fd, 1, 16, &on, 4);
+            return fd;
+        }
         sys_close(fd);
         if (r != 0 - 11) { return _vpw_why(r); }
         if (_vpw_now() >= until) { return VANI_PIPEWIRE_TIMEOUT; }
@@ -865,6 +874,7 @@ fn vani_pipewire_state(s): i64 {
     if (p.stage != _VPW_READY) { return 0; }
     if (p.suspended == 1) { return 7; }
     if (p.drain_tag >= 0) { return 5; }
+    if (p.drained == 1) { return 2; }
     return p.run + 2;
 }
 

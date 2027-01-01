@@ -1100,7 +1100,17 @@ fn test_drain() {
     assert_eq(vani_pipewire_drain(s), 1, "and then it was");
     assert_eq(vani_pipewire_drain(s), 1, "for good");
     assert_eq(vani_pipewire_state(s), 2, "ready and silent");
-    # PipeWire says UNDERFLOW after a drain
+    # PipeWire's card plays on for a moment, and then it says UNDERFLOW
+    srv.run = 1;
+    srv.cycle = 100 * T_MS;
+    srv.cycle_at = _t_now;
+    srv.t0 = _t_now;
+    srv.took = 4800 * 4;
+    ps_say_started(srv);
+    t_step();
+    assert_eq(vani_pipewire_state(s), 2, "silent for us");
+    srv.run = 0;
+    srv.cycle = 0;
     ps_say_underflow(srv);
     t_step();
     assert_eq(vani_pipewire_state(s), 2, "an empty stream after a drain");
