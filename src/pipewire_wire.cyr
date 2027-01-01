@@ -1,0 +1,343 @@
+# pipewire_wire.cyr — the bytes of PulseAudio's native protocol
+#
+# Half of the module vani-pipewire ([lib.pipewire] in cyrius.cyml →
+# dist/vani-pipewire.cyr). It writes and reads the values of the protocol
+# and cuts a stream of bytes into packets. Nothing here makes a system
+# call or keeps anything: bytes in, values out. fuzz/pipewire_packet.fcyr
+# calls it with what a server must never send.
+#
+# The module names nothing of vani's other files, and none of them names
+# anything of it (docs/adr/0006).
+#
+# A FRAME is 20 bytes of head and then bytes. The head is five numbers of
+# 4 bytes, the big end first: length, channel, offset (two), flags.
+# Channel 0xFFFFFFFF is a packet, any other channel is sound.
+#
+# A PACKET is a row of values, each behind one byte that says its kind:
+#   L  4 bytes, a number          B  1 byte
+#   R  8 bytes, unsigned          r  8 bytes, signed
+#   U  8 bytes, microseconds      T  4 + 4 bytes, seconds and microseconds
+#   1 0  true, false              t  text and a zero byte    N  no text
+#   x  4 bytes of length, bytes   a  format, channels, 4 bytes of rate
+#   m  count, a byte a channel    v  count, 4 bytes a channel
+#   P  properties: (t key, L length, x length bytes) .. N
+# First comes the command (L), then a number that the sender chose (L),
+# the tag: an answer repeats it.
+
+enum _VaniPwWire {
+    _VPW_HEAD   = 20;        # bytes of a frame's head
+    _VPW_IN_MAX = 16384;     # the longest packet that is taken from a server
+    _VPW_PACKET = 0xFFFFFFFF;
+    _VPW_E_WIRE = 0 - 71;    # what breaks the rules (VANI_PIPEWIRE_PROTOCOL)
+}
+
+enum _VaniPwCommand {
+    _VPW_C_ERROR = 0;
+    _VPW_C_REPLY = 2;
+    _VPW_C_CREATE = 3;
+    _VPW_C_AUTH = 8;
+    _VPW_C_NAME = 9;
+    _VPW_C_DRAIN = 12;
+    _VPW_C_LATENCY = 14;
+    _VPW_C_REQUEST = 61;
+    _VPW_C_OVERFLOW = 62;
+    _VPW_C_UNDERFLOW = 63;
+    _VPW_C_KILLED = 64;
+    _VPW_C_SUSPENDED = 76;
+    _VPW_C_MOVED = 78;
+    _VPW_C_STARTED = 86;
+    _VPW_C_BUFFER = 94;
+}
+
+# ================================================================
+# Writing. Each call writes at `at` and answers the address behind.
+# The caller has the room: every message of ours has a longest form,
+# and tests/tcyr/vani_pipewire.tcyr holds it under that room.
+# ================================================================
+
+fn _vpw_store32(at, v): i64 {
+    store8(at, v >> 24);
+    store8(at + 1, v >> 16);
+    store8(at + 2, v >> 8);
+    store8(at + 3, v);
+    return at + 4;
+}
+
+fn _vpw_put32(at, v): i64 {
+    store8(at, 76);                     # 'L'
+    return _vpw_store32(at + 1, v);
+}
+
+fn _vpw_put_bools(at, v, n): i64 {
+    var i = 0;
+    while (i < n) {
+        store8(at + i, 48 + v);         # '0' or '1'
+        i = i + 1;
+    }
+    return at + n;
+}
+
+fn _vpw_put_text(at, s, n): i64 {
+    store8(at, 116);                    # 't'
+    memcpy(at + 1, s, n);
+    store8(at + 1 + n, 0);
+    return at + n + 2;
+}
+
+# n bytes of zero: `x`, the length, the bytes.
+fn _vpw_put_zeros(at, n): i64 {
+    store8(at, 120);                    # 'x'
+    at = _vpw_store32(at + 1, n);
+    memset(at, 0, n);
+    return at + n;
+}
+
+# A list with one property. The zero byte behind a text belongs to its length.
+fn _vpw_put_property(at, key, val, n): i64 {
+    store8(at, 80);                     # 'P'
+    at = _vpw_put_text(at + 1, key, strlen(key));
+    at = _vpw_put32(at, n + 1);
+    store8(at, 120);
+    at = _vpw_store32(at + 1, n + 1);
+    memcpy(at, val, n);
+    store8(at + n, 0);
+    store8(at + n + 1, 78);             # 'N': the end of the list
+    return at + n + 2;
+}
+
+fn _vpw_put_head(at, len, chan): i64 {
+    _vpw_store32(at, len);
+    _vpw_store32(at + 4, chan);
+    store32(at + 8, 0);
+    store32(at + 12, 0);
+    store32(at + 16, 0);
+    return at + _VPW_HEAD;
+}
+
+# The message that makes the stream: `wire_fmt` is the protocol's number
+# of the sample format, `bytes` how much sound the server holds ahead.
+fn _vpw_put_create(at, wire_fmt, channels, rate, bytes): i64 {
+    store8(at, 97);                     # 'a'
+    store8(at + 1, wire_fmt);
+    store8(at + 2, channels);
+    at = _vpw_store32(at + 3, rate);
+    store8(at, 109);                    # 'm': 0 is the middle, 1 left, 2 right
+    store8(at + 1, channels);
+    if (channels == 1) {
+        store8(at + 2, 0);
+    } else {
+        store8(at + 2, 1);
+        store8(at + 3, 2);
+    }
+    at = at + 2 + channels;
+    at = _vpw_put32(at, 0xFFFFFFFF);    # no output by number
+    store8(at, 78);                     # and none by name: any
+    at = _vpw_put32(at + 1, 0xFFFFFFFF);    # the most it may hold: its own limit
+    at = _vpw_put_bools(at, 0, 1);      # it starts by itself
+    at = _vpw_put32(at, bytes);
+    at = _vpw_put32(at, 0xFFFFFFFF);    # when it starts, and the smallest
+    at = _vpw_put32(at, 0xFFFFFFFF);    # request: the server's choice
+    at = _vpw_put32(at, 0);             # with no other stream
+    store8(at, 118);                    # 'v': full volume, not used (below)
+    store8(at + 1, channels);
+    at = at + 2;
+    var i = 0;
+    while (i < channels) {
+        at = _vpw_store32(at, 0x10000);
+        i = i + 1;
+    }
+    at = _vpw_put_bools(at, 0, 8);      # nothing fixed or forbidden, not muted
+    at = _vpw_put_bools(at, 1, 1);      # `bytes` is the whole delay
+    at = _vpw_put_property(at, "media.name", "playback", 8);
+    at = _vpw_put_bools(at, 0, 7);      # the volume is what the user chose last
+    store8(at, 66);                     # 'B': no list of other formats
+    store8(at + 1, 0);
+    return at + 2;
+}
+
+# ================================================================
+# Reading. `bad` is set by the first value that is not what was asked
+# for or that runs past the end; from then on every read answers 0.
+# ================================================================
+
+struct _VpwRead {
+    at: i64;       # the next byte
+    end: i64;      # the byte behind the packet
+    bad: i64;      # 1: something did not fit
+}
+
+# The address of n bytes behind the kind `kind`, or 0.
+fn _vpw_take(r: *_VpwRead, kind, n): i64 {
+    if (r.bad != 0) { return 0; }
+    if (r.end - r.at < n + 1) {
+        r.bad = 1;
+        return 0;
+    }
+    if (load8(r.at) != kind) {
+        r.bad = 1;
+        return 0;
+    }
+    var p = r.at + 1;
+    r.at = p + n;
+    return p;
+}
+
+fn _vpw_load32(p): i64 {
+    return (load8(p) << 24) | (load8(p + 1) << 16) | (load8(p + 2) << 8) | load8(p + 3);
+}
+
+fn _vpw_get32(r: *_VpwRead): i64 {
+    var p = _vpw_take(r, 76, 4);
+    if (p == 0) { return 0; }
+    return _vpw_load32(p);
+}
+
+fn _vpw_get64(r: *_VpwRead, kind): i64 {
+    var p = _vpw_take(r, kind, 8);
+    if (p == 0) { return 0; }
+    return (_vpw_load32(p) << 32) | _vpw_load32(p + 4);
+}
+
+fn _vpw_get_bool(r: *_VpwRead): i64 {
+    if (r.bad != 0) { return 0; }
+    if (r.at >= r.end) {
+        r.bad = 1;
+        return 0;
+    }
+    var c = load8(r.at);
+    if (c != 48) {
+        if (c != 49) {
+            r.bad = 1;
+            return 0;
+        }
+    }
+    r.at = r.at + 1;
+    return c - 48;
+}
+
+# A text or none. Its bytes are passed over: nothing that a server calls
+# itself is kept.
+fn _vpw_skip_text(r: *_VpwRead): i64 {
+    if (r.bad != 0) { return 0; }
+    if (r.at < r.end) {
+        if (load8(r.at) == 78) {
+            r.at = r.at + 1;
+            return 0;
+        }
+    }
+    if (_vpw_take(r, 116, 0) == 0) { return 0; }
+    while (r.at < r.end) {
+        r.at = r.at + 1;
+        if (load8(r.at - 1) == 0) { return 1; }
+    }
+    r.bad = 1;
+    return 0;
+}
+
+# Microseconds, held between 0 and ten seconds. No card is further behind.
+fn _vpw_get_usec(r: *_VpwRead): i64 {
+    var us = _vpw_get64(r, 85);
+    if (us < 0) { return 10000000; }
+    if (us > 10000000) { return 10000000; }
+    return us;
+}
+
+# ----------------------------------------------------------------
+# The three long ones. 0, or _VPW_E_WIRE.
+# ----------------------------------------------------------------
+
+struct _VpwCreated {
+    chan: i64;
+    missing: i64;      # bytes that the server wants now
+    buffer: i64;       # bytes that it holds ahead
+    wire_fmt: i64;
+    channels: i64;
+    rate: i64;
+    suspended: i64;
+    usec: i64;         # the delay behind the buffer
+}
+
+fn _vpw_read_created(r: *_VpwRead, c: *_VpwCreated): i64 {
+    c.chan = _vpw_get32(r);
+    _vpw_get32(r);                      # its number in the mixer
+    c.missing = _vpw_get32(r);
+    _vpw_get32(r);                      # the most it holds
+    c.buffer = _vpw_get32(r);
+    _vpw_get32(r);
+    _vpw_get32(r);
+    var spec = _vpw_take(r, 97, 6);
+    if (spec == 0) { return _VPW_E_WIRE; }
+    c.wire_fmt = load8(spec);
+    c.channels = load8(spec + 1);
+    c.rate = _vpw_load32(spec + 2);
+    var map = _vpw_take(r, 109, 1);
+    if (map == 0) { return _VPW_E_WIRE; }
+    if (load8(map) != c.channels) { return _VPW_E_WIRE; }
+    if (r.end - r.at < c.channels) { return _VPW_E_WIRE; }
+    r.at = r.at + c.channels;
+    _vpw_get32(r);                      # the output, by number and by name
+    _vpw_skip_text(r);
+    c.suspended = _vpw_get_bool(r);
+    c.usec = _vpw_get_usec(r);
+    if (r.bad != 0) { return _VPW_E_WIRE; }
+    return 0;
+}
+
+struct _VpwDelay {
+    usec: i64;         # behind the queue
+    queued: i64;       # bytes in the queue, as the server counts them
+    playing: i64;
+}
+
+fn _vpw_read_delay(r: *_VpwRead, d: *_VpwDelay): i64 {
+    d.usec = _vpw_get_usec(r);
+    _vpw_get64(r, 85);
+    d.playing = _vpw_get_bool(r);
+    _vpw_take(r, 84, 8);                # our time and the server's: not used
+    _vpw_take(r, 84, 8);
+    var written = _vpw_get64(r, 114);
+    d.queued = written - _vpw_get64(r, 114);
+    _vpw_get64(r, 82);
+    _vpw_get64(r, 82);
+    if (r.bad != 0) { return _VPW_E_WIRE; }
+    return 0;
+}
+
+# What a server says about its buffer: after a move to another output, or
+# by itself. `moved` is 1 for the first. The channel was read before.
+struct _VpwBuffer {
+    buffer: i64;
+    suspended: i64;
+}
+
+fn _vpw_read_buffer(r: *_VpwRead, moved, b: *_VpwBuffer): i64 {
+    b.suspended = 0;
+    if (moved == 1) {
+        _vpw_get32(r);
+        _vpw_skip_text(r);
+        b.suspended = _vpw_get_bool(r);
+    }
+    _vpw_get32(r);
+    b.buffer = _vpw_get32(r);
+    if (r.bad != 0) { return _VPW_E_WIRE; }
+    return 0;
+}
+
+# ================================================================
+# Cutting the stream into packets
+# ================================================================
+
+# `have` bytes lie at `at`. The length of the packet whose bytes begin at
+# at + _VPW_HEAD when all of it is there, 0 when more has to come, or
+# _VPW_E_WIRE: a length of 0 or over _VPW_IN_MAX, sound (nobody asked for
+# any), or flags (shared memory, which we said we do not have).
+fn _vpw_cut(at, have): i64 {
+    if (have < _VPW_HEAD) { return 0; }
+    var len = _vpw_load32(at);
+    if (len == 0) { return _VPW_E_WIRE; }
+    if (len > _VPW_IN_MAX) { return _VPW_E_WIRE; }
+    if (_vpw_load32(at + 4) != _VPW_PACKET) { return _VPW_E_WIRE; }
+    if (load32(at + 16) != 0) { return _VPW_E_WIRE; }
+    if (have - _VPW_HEAD < len) { return 0; }
+    return len;
+}
