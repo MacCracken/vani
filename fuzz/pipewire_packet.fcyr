@@ -1,0 +1,245 @@
+# fuzz/pipewire_packet.fcyr — the readers of src/pipewire_wire.cyr
+# against bytes that no server should send
+#
+# Every packet ends at the end of a page with nothing behind it, so a
+# read past the end stops the program. Half of the packets begin as a
+# right answer and are then changed, cut or made longer; the others are
+# noise. Checked besides: nothing is read behind `end`, `bad` is set for
+# good, and what comes out lies in its limits.
+#
+# The numbers come from a seed, so a failure comes again.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/io.cyr"
+include "lib/freelist.cyr"
+include "lib/mmap.cyr"
+include "lib/fmt.cyr"
+include "src/pipewire_wire.cyr"
+
+const ROUNDS = 400000;
+const PAGE = 65536;            # a multiple of every page size
+
+var seed = 20270101;
+var round = 0;
+
+fn rnd(n): i64 {
+    seed = (seed * 6364136223846793005 + 1442695040888963407);
+    return ((seed >> 33) & 0x7FFFFFFF) % n;
+}
+
+fn must(cond, what) {
+    if (cond) { return; }
+    sys_write(2, "FAIL: ", 6);
+    sys_write(2, what, strlen(what));
+    sys_write(2, "\nround ", 7);
+    efmt_int(round);
+    sys_write(2, "\n", 1);
+    sys_exit(1);
+}
+
+var tmp = 0;                   # where a packet is made
+var n = 0;
+var last = 0;                  # the last byte that may be read, and one more
+
+fn b(v): i64 {
+    store8(tmp + n, v);
+    n = n + 1;
+    return 0;
+}
+
+fn be(v, size): i64 {
+    while (size > 0) {
+        size = size - 1;
+        b(v >> (size * 8));
+    }
+    return 0;
+}
+
+fn num(kind, v, size): i64 {
+    b(kind);
+    return be(v, size);
+}
+
+# A number that is often a limit.
+fn odd(): i64 {
+    var k = rnd(8);
+    if (k == 0) { return 0; }
+    if (k == 1) { return 0 - 1; }
+    if (k == 2) { return 0x80000000; }
+    if (k == 3) { return 1 << 63; }
+    if (k == 4) { return 10000000 + rnd(3) - 1; }
+    return rnd(100000);
+}
+
+fn text(): i64 {
+    if (rnd(4) == 0) { return b('N'); }
+    b('t');
+    var k = rnd(40);
+    while (k > 0) {
+        b(1 + rnd(255));
+        k = k - 1;
+    }
+    return b(0);
+}
+
+fn make(kind): i64 {
+    n = 0;
+    if (kind == 0) {                           # CREATE's answer
+        var i = 0;
+        while (i < 7) {
+            num('L', odd(), 4);
+            i = i + 1;
+        }
+        var ch = 1 + rnd(2);
+        b('a');
+        b(3);
+        b(ch);
+        be(48000, 4);
+        b('m');
+        b(ch);
+        b(1);
+        if (ch == 2) { b(2); }
+        num('L', odd(), 4);
+        text();
+        b('0' + rnd(2));
+        num('U', odd(), 8);
+    }
+    if (kind == 1) {                           # the delay
+        num('U', odd(), 8);
+        num('U', 0, 8);
+        b('0' + rnd(2));
+        num('T', odd(), 8);
+        num('T', odd(), 8);
+        num('r', odd(), 8);
+        num('r', odd(), 8);
+        num('R', odd(), 8);
+        num('R', odd(), 8);
+    }
+    if (kind == 2) {                           # MOVED
+        num('L', odd(), 4);
+        text();
+        b('0' + rnd(2));
+    }
+    if (kind == 2 || kind == 3) {              # and a new buffer
+        num('L', odd(), 4);
+        num('L', odd(), 4);
+        num('L', odd(), 4);
+        num('L', odd(), 4);
+        num('U', odd(), 8);
+    }
+    if (kind == 4) {
+        var k = rnd(300);
+        while (k > 0) {
+            b(rnd(256));
+            k = k - 1;
+        }
+    }
+    return 0;
+}
+
+fn spoil(): i64 {
+    var k = rnd(4);
+    while (k > 0 && n > 0) {
+        store8(tmp + rnd(n), rnd(256));
+        k = k - 1;
+    }
+    if (rnd(3) == 0 && n > 0) { n = rnd(n); }
+    return 0;
+}
+
+fn in_range(v, low, high): bool {
+    return v >= low && v <= high;
+}
+
+# One reader over the packet at the end of the page.
+fn read_one(kind, at): i64 {
+    var r: _VpwRead;
+    r.at = at;
+    r.end = last;
+    r.bad = 0;
+    var e = 0;
+    if (kind == 0) {
+        var c: _VpwCreated;
+        e = _vpw_read_created(&r, &c);
+        if (e == 0) {
+            must(in_range(c.chan, 0, 0xFFFFFFFF), "a channel of 4 bytes");
+            must(in_range(c.missing, 0, 0xFFFFFFFF), "a request of 4 bytes");
+            must(in_range(c.buffer, 0, 0xFFFFFFFF), "a buffer of 4 bytes");
+            must(in_range(c.channels, 0, 255), "a count of 1 byte");
+            must(in_range(c.suspended, 0, 1), "a truth");
+            must(in_range(c.usec, 0, 10000000), "at most ten seconds");
+        }
+    }
+    if (kind == 1) {
+        var d: _VpwDelay;
+        e = _vpw_read_delay(&r, &d);
+        if (e == 0) {
+            must(in_range(d.usec, 0, 10000000), "at most ten seconds of delay");
+            must(in_range(d.playing, 0, 1), "playing or not");
+        }
+    }
+    if (kind == 2 || kind == 3) {
+        var w: _VpwBuffer;
+        e = _vpw_read_buffer(&r, 3 - kind, &w);
+        if (e == 0) {
+            must(in_range(w.buffer, 0, 0xFFFFFFFF), "a new buffer of 4 bytes");
+            must(in_range(w.suspended, 0, 1), "suspended or not");
+        }
+    }
+    if (kind == 4) {
+        var k = rnd(20);
+        while (k > 0) {
+            var what = rnd(6);
+            var v = 0;
+            if (what == 0) { v = _vpw_get32(&r); }
+            if (what == 1) { v = _vpw_get64(&r, load8(tmp)); }
+            if (what == 2) { v = _vpw_get_bool(&r); }
+            if (what == 3) { v = _vpw_skip_text(&r); }
+            if (what == 4) { v = _vpw_get_usec(&r); }
+            if (what == 5) { _vpw_take(&r, load8(tmp), rnd(9)); }
+            if (r.bad == 1) { must(v == 0, "after the first mistake there is only 0"); }
+            k = k - 1;
+        }
+    }
+    must(r.at <= r.end, "no reader passes the end");
+    must(e == 0 || e == _VPW_E_WIRE, "right or wrong, nothing else");
+    return e;
+}
+
+fn cut_one(at): i64 {
+    var have = last - at;
+    if (rnd(2) == 0 && have >= 20) {           # a head that could be right
+        _vpw_put_head(at, have - 20 + rnd(3) - 1, 0xFFFFFFFF);
+    }
+    var len = _vpw_cut(at, have);
+    must(len >= _VPW_E_WIRE, "a length or the one error");
+    if (len > 0) { must(len <= have - 20 && len <= 16384, "a packet that is all there"); }
+    return len;
+}
+
+fn main(): i64 {
+    tmp = fl_alloc(4096);
+    var map = mmap_anon(PAGE * 2);
+    must(map > 0, "two pieces of memory");
+    must(syscall(SYS_MUNMAP, map + PAGE, PAGE) == 0, "and the second away");
+    last = map + PAGE;
+    var good = 0;
+    var cut = 0;
+    while (round < ROUNDS) {
+        var kind = rnd(5);
+        make(kind);
+        if (rnd(4) != 0) { spoil(); }
+        memcpy(last - n, tmp, n);
+        if (read_one(kind, last - n) == 0) { good = good + 1; }
+        if (cut_one(last - n) > 0) { cut = cut + 1; }
+        round = round + 1;
+    }
+    # a fuzzer that only ever hears "wrong" would test one line
+    must(good > ROUNDS / 5 && good < ROUNDS, "some packets were right, and some were not");
+    must(cut > ROUNDS / 20, "some heads fitted");
+    return 0;
+}
+
+var r = main();
+sys_exit(r);

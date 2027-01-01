@@ -1,0 +1,1495 @@
+# tests/tcyr/vani_pipewire.tcyr — the module vani-pipewire against a
+# pretend sound server
+#
+# No device, no sound, no server of the desktop: every stream here runs
+# over a sys_socketpair whose other end is tests/pipewire/pretend_server.cyr,
+# in this process (tests/pipewire/by_turns.cyr plays the two by turns).
+# ⛔ No row may call vani_pipewire_open: with the environment of whoever
+# runs the tests it would find that user's own sound server. Where the
+# server is found is tested in vani_pipewire_find.tcyr, with an
+# environment of its own.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/io.cyr"
+include "lib/freelist.cyr"
+include "lib/net.cyr"                # sock_shutdown
+include "lib/assert.cyr"
+include "src/alsa.cyr"             # the names of its formats; it is not called
+include "src/pipewire_wire.cyr"
+include "src/pipewire.cyr"
+include "tests/pipewire/pretend_server.cyr"
+include "tests/pipewire/by_turns.cyr"
+
+# ================================================================
+# Helpers
+# ================================================================
+
+# A stream that is ready, at a good server of this version.
+fn t_ready(version): i64 {
+    return t_open_as(t_server(version), 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 1000);
+}
+
+var _t_sound = 0;          # one MiB for the program's samples
+
+# Write up to `frames` frames of the pattern, going on where `done` bytes
+# ended. No more is filled in than there is room for, and one frame.
+fn t_play(s, done, frames, bpf): i64 {
+    var most = vani_pipewire_avail(s) + 1;
+    if (most > frames) { most = frames; }
+    if (most > 0) { ps_fill(_t_sound, done, most * bpf); }
+    return vani_pipewire_write(s, _t_sound, frames);
+}
+
+fn t_hex(c): i64 {
+    if (c >= 'a') { return c - 'a' + 10; }
+    return c - '0';
+}
+
+# 1 when the n bytes at p are the ones that `hex` spells.
+fn t_bytes_are(p, n, hex: cstring): i64 {
+    if (strlen(hex) != n * 2) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (load8(p + i) != t_hex(load8(hex + i * 2)) * 16 + t_hex(load8(hex + i * 2 + 1))) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# ================================================================
+# The bytes
+# ================================================================
+
+fn test_our_messages() {
+    test_group("the messages we send");
+    var fd = t_server(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    var s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 4800, 0);
+    var want = "";
+    ps_step(_t_srv, _t_now);
+    assert_eq(srv.lastlen, 276, "AUTH is 276 bytes");
+    want = "4c000000084c000000004c000000177800000100";
+    assert(t_bytes_are(srv.last, 20, want), "AUTH: command 8, tag 0, version 23, 256 bytes");
+    var sum = 0;
+    var i = 20;
+    while (i < 276) {
+        sum = sum + load8(srv.last + i);
+        i = i + 1;
+    }
+    assert_eq(sum, 0, "the cookie is zeros");
+    vani_pipewire_avail(s);
+    ps_step(_t_srv, _t_now);
+    want = "4c000000094c0000000150746170706c69636174696f6e2e6e616d65004c0000000878000000086120747269616c004e";
+    assert(t_bytes_are(srv.last, srv.lastlen, want), "the name is one property and nothing else");
+    vani_pipewire_avail(s);
+    ps_step(_t_srv, _t_now);
+    want = "4c000000034c000000026103020000bb806d0201024cffffffff4e4cffffffff304c00004b004cffffffff4cffffffff" +
+        "4c000000007602000100000001000030303030303030303150746d656469612e6e616d65004c00000009780000000970" +
+        "6c61796261636b004e303030303030304200";
+    assert(t_bytes_are(srv.last, srv.lastlen, want), "the message that makes the stream");
+    vani_pipewire_avail(s);
+    ps_step(_t_srv, _t_now);
+    want = "4c0000000e4c000000034c00000007540000000000000000";
+    assert(t_bytes_are(srv.last, srv.lastlen, want), "the question about the delay");
+    t_play(s, 0, 100, 4);
+    vani_pipewire_drain(s);
+    ps_step(_t_srv, _t_now);
+    assert(t_bytes_are(srv.last, srv.lastlen, "4c0000000c4c000000044c00000007"), "the drain");
+    assert_eq(srv.bad, 0, "the server finds nothing wrong");
+    t_end(s);
+
+    fd = t_server(23);
+    srv = ps_of(_t_srv);
+    s = t_open_as(fd, 192000, 1, SND_PCM_FORMAT_FLOAT_LE, 384000, 1000);
+    assert(s > 0, "one channel, f32, 192,000 and two seconds");
+    assert_eq(srv.wire_fmt, 5, "f32 is the protocol's 5");
+    assert_eq(srv.channels, 1, "one channel arrives");
+    assert_eq(srv.rate, 192000, "and the rate");
+    assert_eq(srv.tlen, 1536000, "and two seconds of it in bytes");
+    assert_eq(srv.bad, 0, "that message is well formed too");
+    t_end(s);
+}
+
+fn test_longest_message() {
+    test_group("the longest message has its room");
+    var buf = fl_alloc(1024);
+    var name = fl_alloc(128);
+    memset(name, 'n', 127);
+    var n = _vpw_put_property(_vpw_put32(_vpw_put32(buf + 20, 9), 1), "application.name", name, 127) - buf;
+    assert(n <= _VPW_MSG_MAX, "a name of 127 bytes");
+    n = _vpw_put_create(buf + 30, 5, 2, 192000, 3072000) - buf;
+    assert(n <= _VPW_MSG_MAX, "two channels");
+    n = _vpw_put_zeros(buf + 35, 256) - buf;
+    assert(n <= _VPW_MSG_MAX, "AUTH");
+    assert_eq(_VPW_OUT_MAX, _VPW_BLOCK + _VPW_HEAD + 3 * _VPW_MSG_MAX, "a frame of sound and three of them");
+    fl_free(buf);
+    fl_free(name);
+}
+
+fn t_reader(r: *_VpwRead, at, n): i64 {
+    r.at = at;
+    r.end = at + n;
+    r.bad = 0;
+    return 0;
+}
+
+fn test_readers() {
+    test_group("reading values, at the end and past it");
+    var b[64];
+    var r: _VpwRead;
+    memset(&b, 0, 64);
+    store8(&b, 'L');
+    store8(&b + 1, 0xFE);
+    store8(&b + 4, 1);
+    t_reader(&r, &b, 5);
+    assert_eq(_vpw_get32(&r), 0xFE000001, "a number of 4 bytes is never negative");
+    assert(r.bad == 0 && r.at == r.end, "all five bytes were used");
+    assert_eq(_vpw_get32(&r), 0, "nothing is left");
+    assert_eq(r.bad, 1, "and that is said");
+    t_reader(&r, &b, 4);
+    assert_eq(_vpw_get32(&r), 0, "one byte short: 0");
+    assert_eq(r.bad, 1, "and bad");
+    r.end = r.at + 60;
+    assert_eq(_vpw_get32(&r), 0, "bad stays bad, whatever comes");
+    t_reader(&r, &b, 0);
+    _vpw_get32(&r);
+    assert_eq(r.bad, 1, "an empty packet");
+    t_reader(&r, &b, 9);
+    _vpw_get64(&r, 'R');
+    assert_eq(r.bad, 1, "another kind than the one asked for");
+    store8(&b, 'r');
+    t_reader(&r, &b, 9);
+    assert_eq(_vpw_get64(&r, 'r'), 0 - 0x01FFFFFF00000000, "8 bytes, signed");
+    t_reader(&r, &b, 8);
+    _vpw_get64(&r, 'r');
+    assert_eq(r.bad, 1, "8 bytes, one short");
+
+    store8(&b, '1');
+    store8(&b + 1, '0');
+    store8(&b + 2, '2');
+    t_reader(&r, &b, 3);
+    assert_eq(_vpw_get_bool(&r), 1, "true");
+    assert_eq(_vpw_get_bool(&r), 0, "false");
+    assert_eq(r.bad, 0, "both are fine");
+    _vpw_get_bool(&r);
+    assert_eq(r.bad, 1, "a third kind of truth is not");
+    t_reader(&r, &b, 0);
+    _vpw_get_bool(&r);
+    assert_eq(r.bad, 1, "no byte, no truth");
+
+    store8(&b, 't');
+    store8(&b + 1, 'a');
+    store8(&b + 2, 0);
+    store8(&b + 3, 'N');
+    store8(&b + 4, 't');
+    store8(&b + 5, 'a');
+    t_reader(&r, &b, 6);
+    assert_eq(_vpw_skip_text(&r), 1, "a text");
+    assert_eq(r.at - &b, 3, "up to behind its zero byte");
+    assert_eq(_vpw_skip_text(&r), 0, "no text");
+    assert(r.bad == 0 && r.at - &b == 4, "is one byte, and fine");
+    _vpw_skip_text(&r);
+    assert_eq(r.bad, 1, "a text without its end");
+    t_reader(&r, &b, 1);
+    _vpw_skip_text(&r);
+    assert_eq(r.bad, 1, "only the kind of a text");
+
+    store8(&b, 'U');
+    store64(&b + 1, 0);
+    store8(&b + 6, 0x98);
+    store8(&b + 7, 0x96);
+    store8(&b + 8, 0x80);
+    t_reader(&r, &b, 9);
+    assert_eq(_vpw_get_usec(&r), 10000000, "ten seconds");
+    store8(&b + 8, 0x81);
+    t_reader(&r, &b, 9);
+    assert_eq(_vpw_get_usec(&r), 10000000, "one microsecond more is ten seconds");
+    store8(&b + 8, 0x7F);
+    t_reader(&r, &b, 9);
+    assert_eq(_vpw_get_usec(&r), 9999999, "one less is itself");
+    store8(&b + 1, 0x80);
+    t_reader(&r, &b, 9);
+    assert_eq(_vpw_get_usec(&r), 10000000, "2^63 and more is ten seconds");
+}
+
+fn t_cut(len, chan, flags, have): i64 {
+    var h[32];
+    store64(&h, 0);
+    store64(&h + 8, 0);
+    _vpw_store32(&h, len);
+    _vpw_store32(&h + 4, chan);
+    _vpw_store32(&h + 16, flags);
+    return _vpw_cut(&h, have);
+}
+
+fn test_cut() {
+    test_group("cutting the stream into packets");
+    assert_eq(t_cut(10, 0xFFFFFFFF, 0, 0), 0, "nothing came");
+    assert_eq(t_cut(0, 0, 1, 19), 0, "19 bytes are no head yet");
+    assert_eq(t_cut(10, 0xFFFFFFFF, 0, 20), 0, "a head alone");
+    assert_eq(t_cut(10, 0xFFFFFFFF, 0, 29), 0, "one byte is missing");
+    assert_eq(t_cut(10, 0xFFFFFFFF, 0, 30), 10, "a whole packet");
+    assert_eq(t_cut(10, 0xFFFFFFFF, 0, 31), 10, "and the first byte of the next");
+    assert_eq(t_cut(0, 0xFFFFFFFF, 0, 20), _VPW_E_WIRE, "a length of 0");
+    assert_eq(t_cut(1, 0xFFFFFFFF, 0, 21), 1, "a length of 1");
+    assert_eq(t_cut(16384, 0xFFFFFFFF, 0, 20), 0, "16,384 may come");
+    assert_eq(t_cut(16384, 0xFFFFFFFF, 0, 16404), 16384, "and is taken");
+    assert_eq(t_cut(16385, 0xFFFFFFFF, 0, 20), _VPW_E_WIRE, "16,385 may not");
+    assert_eq(t_cut(0x80000000, 0xFFFFFFFF, 0, 20), _VPW_E_WIRE, "2^31");
+    assert_eq(t_cut(0xFFFFFFFF, 0xFFFFFFFF, 0, 20), _VPW_E_WIRE, "2^32 - 1");
+    assert_eq(t_cut(10, 7, 0, 30), _VPW_E_WIRE, "sound, which nobody asked for");
+    assert_eq(t_cut(10, 0xFFFFFFFF, 1, 30), _VPW_E_WIRE, "flags: shared memory");
+    assert_eq(_VPW_E_WIRE, VANI_PIPEWIRE_PROTOCOL, "one number for both");
+}
+
+# Every answer, cut short after each byte with a head that fits: what we
+# need of it is there, or it is refused. kind 1 CREATE, 2 the delay,
+# 3 MOVED, 4 a new buffer. Answers the shortest length that was taken.
+fn t_shortest(kind, at, n): i64 {
+    var k = 0;
+    var taken = 0 - 1;
+    while (k <= n) {
+        var r: _VpwRead;
+        t_reader(&r, at, k);
+        _vpw_get32(&r);
+        _vpw_get32(&r);
+        var e = 0;
+        if (kind == 1) {
+            var c: _VpwCreated;
+            e = _vpw_read_created(&r, &c);
+        }
+        if (kind == 2) {
+            var d: _VpwDelay;
+            e = _vpw_read_delay(&r, &d);
+        }
+        if (kind >= 3) {
+            var b: _VpwBuffer;
+            _vpw_get32(&r);
+            e = _vpw_read_buffer(&r, kind == 3, &b);
+        }
+        if (e != 0 && e != _VPW_E_WIRE) { return 0 - 2; }
+        if (r.at > at + k) { return 0 - 3; }
+        if (e == 0 && taken < 0) { taken = k; }
+        if (e != 0 && taken >= 0) { return 0 - 4; }
+        k = k + 1;
+    }
+    return taken;
+}
+
+fn test_short_answers() {
+    test_group("answers that are cut short");
+    var fd = t_server(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    var s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 1000);
+    srv.no_request = 1;
+    t_step();
+    srv.outlen = 0;
+    srv.outpos = 0;
+    # the answer to CREATE, as this server gives it, without its head
+    pk_open(srv);
+    srv.outlen = 20;
+    pk_u32(srv, 2);
+    pk_u32(srv, 2);
+    pk_u32(srv, 7);
+    pk_u32(srv, 42);
+    pk_u32(srv, 19200);
+    ps_buffer_values(srv);
+    pk_byte(srv, 'a');
+    pk_byte(srv, 3);
+    pk_byte(srv, 2);
+    pk_be(srv, 48000, 4);
+    pk_byte(srv, 'm');
+    pk_byte(srv, 2);
+    pk_be(srv, 0x0102, 2);
+    pk_u32(srv, 0);
+    pk_text(srv, "an output");
+    pk_bool(srv, 0);
+    pk_64(srv, 'U', 20000);
+    var whole = srv.outlen - 20;
+    pk_byte(srv, 'f');
+    pk_be(srv, 0x420150, 3);
+    pk_byte(srv, 'N');
+    assert_eq(t_shortest(1, srv.out + 20, srv.outlen - 20), whole, "CREATE: up to its delay, and no byte less");
+    store8(srv.out + 20 + 53, 5);
+    assert_eq(t_shortest(1, srv.out + 20, srv.outlen - 20), 0 - 1, "a map of five channels for two is refused");
+    srv.outlen = 0;
+    pk_open(srv);
+    ps_reply(srv, 3);
+    pk_64(srv, 'U', 20000);
+    pk_64(srv, 'U', 0);
+    pk_bool(srv, 1);
+    pk_64(srv, 'T', 0);
+    pk_64(srv, 'T', 0);
+    pk_64(srv, 'r', 1000);
+    pk_64(srv, 'r', 500);
+    pk_64(srv, 'R', 0);
+    pk_64(srv, 'R', 0);
+    var n = srv.outlen - _pk_start - 20;
+    assert_eq(t_shortest(2, srv.out + _pk_start + 20, n), n, "the delay: all of it");
+    srv.outlen = 0;
+    ps_say_moved(srv, 1);
+    n = srv.outlen - 20;
+    assert_eq(t_shortest(3, srv.out + 20, n), n - 19, "MOVED: up to the new buffer");
+    srv.outlen = 0;
+    ps_say_buffer(srv);
+    n = srv.outlen - 20;
+    assert_eq(t_shortest(4, srv.out + 20, n), n - 19, "a new buffer: the same");
+    srv.outlen = 0;
+    t_end(s);
+}
+
+# ================================================================
+# The opening
+# ================================================================
+
+fn t_check(rate, channels, fmt, name, frames, wait_ms, want, what) {
+    assert_eq(_vpw_check(rate, channels, fmt, name, frames, wait_ms), want, what);
+}
+
+fn test_arguments() {
+    test_group("the arguments of open, at their limits");
+    var no = VANI_PIPEWIRE_INVALID;
+    var s16 = SND_PCM_FORMAT_S16_LE;
+    t_check(7999, 2, s16, "a", 0, 0, no, "7,999 frames a second");
+    t_check(8000, 2, s16, "a", 0, 0, 0, "8,000");
+    t_check(192000, 2, s16, "a", 0, 0, 0, "192,000");
+    t_check(192001, 2, s16, "a", 0, 0, no, "192,001");
+    t_check(0 - 48000, 2, s16, "a", 0, 0, no, "a negative rate");
+    t_check(48000, 0, s16, "a", 0, 0, no, "no channel");
+    t_check(48000, 1, s16, "a", 0, 0, 0, "one");
+    t_check(48000, 2, s16, "a", 0, 0, 0, "two");
+    t_check(48000, 3, s16, "a", 0, 0, no, "three");
+    t_check(48000, 2, SND_PCM_FORMAT_FLOAT_LE, "a", 0, 0, 0, "f32");
+    t_check(48000, 2, SND_PCM_FORMAT_S32_LE, "a", 0, 0, no, "S32_LE");
+    t_check(48000, 2, SND_PCM_FORMAT_S16_BE, "a", 0, 0, no, "S16_BE");
+    t_check(48000, 2, 0 - 1, "a", 0, 0, no, "no format");
+    t_check(48000, 2, s16, "a", 47, 0, no, "under 1 ms of buffer");
+    t_check(48000, 2, s16, "a", 48, 0, 0, "1 ms");
+    t_check(48000, 2, s16, "a", 96000, 0, 0, "2 s");
+    t_check(48000, 2, s16, "a", 96001, 0, no, "one frame more");
+    t_check(48000, 2, s16, "a", 0 - 1, 0, no, "a negative buffer");
+    t_check(48000, 2, s16, "a", 0, 0 - 1, no, "a negative wait");
+    t_check(48000, 2, s16, 0, 0, 0, no, "no name");
+    t_check(48000, 2, s16, "", 0, 0, no, "an empty name");
+    var name = fl_alloc(160);
+    memset(name, 'n', 159);
+    store8(name + 159, 0);
+    t_check(48000, 2, s16, name, 0, 0, no, "a name of 159 bytes");
+    store8(name + 128, 0);
+    t_check(48000, 2, s16, name, 0, 0, no, "of 128");
+    store8(name + 127, 0);
+    t_check(48000, 2, s16, name, 0, 0, 0, "of 127");
+    store8(name + 126, 127);
+    t_check(48000, 2, s16, name, 0, 0, no, "one that ends with DEL");
+    store8(name + 126, 31);
+    t_check(48000, 2, s16, name, 0, 0, no, "or with a control character");
+    store8(name + 126, 0xC3);
+    t_check(48000, 2, s16, name, 0, 0, 0, "bytes above 127 are letters");
+    var fd = t_server(35);
+    var s = _vpw_open_fd(fd, 48000, 2, s16, name, 0, _t_now + 1000 * T_MS);
+    assert(s > 0, "a stream with the longest name");
+    var srv: *PretendServer = ps_of(_t_srv);
+    assert_eq(srv.bad, 0, "the server understands it");
+    t_end(s);
+    fl_free(name);
+}
+
+fn test_versions() {
+    test_group("the server's version");
+    var versions: i64[6];
+    versions[0] = 23;
+    versions[1] = 24;
+    versions[2] = 35;
+    versions[3] = 0x80000000 | 35;
+    versions[4] = 0xFFFF0017;
+    versions[5] = 0xFFFF;
+    var i = 0;
+    while (i < 6) {
+        var s = t_ready(versions[i]);
+        assert(s > 0, "23 and more, with any flags");
+        assert_eq(vani_pipewire_state(s), 2, "ready and silent");
+        t_end(s);
+        i = i + 1;
+    }
+    assert_eq(t_ready(22), VANI_PIPEWIRE_PROTOCOL, "22 is too old");
+    t_end(0);
+    assert_eq(t_ready(0x80000000 | 22), VANI_PIPEWIRE_PROTOCOL, "also with flags");
+    t_end(0);
+    assert_eq(t_ready(0), VANI_PIPEWIRE_PROTOCOL, "and 0");
+    t_end(0);
+}
+
+# A server that does `part` at question q. Answers what open answers.
+fn t_part(part, q, code): i64 {
+    var fd = t_server(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.part = part;
+    srv.at = q;
+    srv.code = code;
+    return t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 20000);
+}
+
+fn test_bad_openings() {
+    test_group("what a server can do in the opening");
+    var q = 1;
+    while (q <= 3) {
+        assert_eq(t_part(PS_ERROR, q, 1), VANI_PIPEWIRE_REFUSED, "ERROR 1: refused");
+        t_end(0);
+        assert_eq(t_part(PS_ERROR, q, 5), VANI_PIPEWIRE_NO_OUTPUT, "ERROR 5: no output");
+        t_end(0);
+        assert_eq(t_part(PS_ERROR, q, 8), VANI_PIPEWIRE_TIMEOUT, "ERROR 8: it waited in vain itself");
+        t_end(0);
+        assert_eq(t_part(PS_ERROR, q, 19), VANI_PIPEWIRE_PROTOCOL, "any other ERROR");
+        t_end(0);
+        assert_eq(t_part(PS_ERROR_CLOSE, q, 1), VANI_PIPEWIRE_REFUSED, "an ERROR and the end: the ERROR counts");
+        t_end(0);
+        assert_eq(t_part(PS_CLOSE, q, 0), VANI_PIPEWIRE_GONE, "the end alone");
+        t_end(0);
+        var t0 = _t_now;
+        assert_eq(t_part(PS_MUTE, q, 0), VANI_PIPEWIRE_TIMEOUT, "no answer");
+        assert(_t_now - t0 > 5000 * T_MS && _t_now - t0 < 5300 * T_MS, "for five seconds, not for the 20 of open");
+        t_end(0);
+        assert_eq(t_part(PS_WRONG_TAG, q, 0), VANI_PIPEWIRE_TIMEOUT, "an answer to something else is none");
+        t_end(0);
+        var s = t_part(PS_EVENT_FIRST, q, 0);
+        assert(s > 0, "events in between do not hurt");
+        assert_eq(vani_pipewire_avail(s), 4800, "and give no room");
+        t_end(s);
+        q = q + 1;
+    }
+    assert_eq(t_part(PS_SHORT_REPLY, 1, 0), VANI_PIPEWIRE_PROTOCOL, "AUTH without a version");
+    t_end(0);
+    var s2 = t_part(PS_SHORT_REPLY, 2, 0);
+    assert(s2 > 0, "what NAME answers is not looked at");
+    t_end(s2);
+    assert_eq(t_part(PS_SHORT_REPLY, 3, 0), VANI_PIPEWIRE_PROTOCOL, "a stream without values");
+    t_end(0);
+
+    # the wait of open is the shorter one
+    var t1 = _t_now;
+    var fd = t_server(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.frozen = 1;
+    _t_sleeps = 0;
+    var late = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 300);
+    assert_eq(late, VANI_PIPEWIRE_TIMEOUT, "300 ms were enough to wait");
+    assert_eq(_t_now - t1, 300 * T_MS, "to the millisecond");
+    assert(_t_sleeps <= 3, "asleep, not spinning");
+    t_end(0);
+}
+
+fn t_lie(rate, fmt, chan, map): i64 {
+    var fd = t_server(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.rate_lie = rate;
+    srv.fmt_lie = fmt;
+    srv.chan_lie = chan;
+    srv.map_lie = map;
+    return t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 1000);
+}
+
+fn test_other_format() {
+    test_group("another format than asked for would be noise");
+    assert_eq(t_lie(1, 0, 0, 0), VANI_PIPEWIRE_PROTOCOL, "another rate");
+    t_end(0);
+    assert_eq(t_lie(0, 2, 0, 0), VANI_PIPEWIRE_PROTOCOL, "another format");
+    t_end(0);
+    assert_eq(t_lie(0, 0, 1, 0), VANI_PIPEWIRE_PROTOCOL, "three channels");
+    t_end(0);
+    assert_eq(t_lie(0, 0, 0 - 1, 0), VANI_PIPEWIRE_PROTOCOL, "one channel");
+    t_end(0);
+    assert_eq(t_lie(0, 0, 0, 1), VANI_PIPEWIRE_PROTOCOL, "a map of other channels");
+    t_end(0);
+    assert_eq(t_lie(0, 0, 0, 250), VANI_PIPEWIRE_PROTOCOL, "a map of 252");
+    t_end(0);
+    var fd = t_server(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.no_name = 1;
+    var s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 1000);
+    assert(s > 0, "an output without a name is fine");
+    t_end(s);
+}
+
+fn test_no_memory() {
+    test_group("no memory");
+    var n = 1;
+    while (n <= 3) {
+        var fd = t_server(35);
+        _h_refuse = n;
+        var e = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 1000);
+        assert_eq(e, VANI_PIPEWIRE_NO_MEMORY, "each of the three allocations may fail");
+        _h_refuse = 0;
+        assert_eq(ps_step(_t_srv, _t_now), 0, "and the socket is closed");
+        t_end(0);
+        n = n + 1;
+    }
+}
+
+# Every answer of a whole opening, one byte in each step; then a server
+# that dies after byte k, for every k.
+fn test_byte_by_byte() {
+    test_group("one byte at a time, and cut off after each");
+    var fd = t_server(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.drip = 1;
+    var s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 4000);
+    assert(s > 0, "the opening, byte by byte");
+    assert_eq(vani_pipewire_avail(s), 4800, "nothing got lost");
+    var total = srv.sent;
+    assert(total > 150, "three answers");
+    t_end(s);
+    var k = 1;
+    var gone = 0;
+    var odd = 0;
+    while (k < total) {
+        fd = t_server(35);
+        srv = ps_of(_t_srv);
+        srv.cut = k;
+        var e = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 4000);
+        if (e == VANI_PIPEWIRE_GONE) { gone = gone + 1; } else { odd = odd + 1; }
+        t_end(e);
+        k = k + 1;
+    }
+    assert_eq(gone, total - 1, "a server that dies after any byte is gone");
+    assert_eq(odd, 0, "and nothing else");
+}
+
+# The opening while the program goes on with its work.
+fn test_open_without_waiting() {
+    test_group("open with wait_ms 0");
+    var fd = t_server(35);
+    var t0 = _t_now;
+    _t_sleeps = 0;
+    var s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 0);
+    assert(s > 0, "a handle at once");
+    assert_eq(vani_pipewire_state(s), 0, "not ready yet");
+    assert_eq(vani_pipewire_avail(s), 0, "no room yet");
+    assert_eq(vani_pipewire_write(s, _t_sound, 100), 0, "nothing is taken");
+    assert_eq(vani_pipewire_delay(s), 0, "no delay to speak of");
+    assert_eq(vani_pipewire_drain(s), 1, "nothing to be heard");
+    assert_eq(vani_pipewire_buffer_frames(s), 0, "no buffer");
+    assert_eq(vani_pipewire_error(s), 0, "and no error");
+    t_step();
+    vani_pipewire_avail(s);
+    t_step();
+    vani_pipewire_avail(s);
+    t_step();
+    assert_eq(vani_pipewire_avail(s), 4800, "three calls later it is ready");
+    assert_eq(vani_pipewire_buffer_frames(s), 4800, "with its buffer");
+    assert_eq(_t_sleeps, 0, "and nobody slept");
+    assert_eq(_t_now, t0, "for not a moment");
+    t_end(s);
+}
+
+# ================================================================
+# Sound
+# ================================================================
+
+fn test_write() {
+    test_group("writing");
+    var s = t_ready(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    assert_eq(vani_pipewire_avail(s), 4800, "a tenth of a second when nothing is asked for");
+    assert_eq(vani_pipewire_write(s, _t_sound, 0 - 1), VANI_PIPEWIRE_INVALID, "a negative number of frames");
+    assert_eq(vani_pipewire_write(s, 0, 10), VANI_PIPEWIRE_INVALID, "no buffer");
+    assert_eq(vani_pipewire_write(s, 0, 0), 0, "nothing of nothing");
+    assert_eq(vani_pipewire_error(s), 0, "a bad argument does not end the stream");
+    assert_eq(t_play(s, 0, 1, 4), 1, "one frame");
+    assert_eq(vani_pipewire_avail(s), 4799, "takes its room");
+    assert_eq(t_play(s, 4, 4799, 4), 4799, "exactly the room");
+    assert_eq(vani_pipewire_avail(s), 0, "is all of it");
+    assert_eq(t_play(s, 19200, 5, 4), 0, "and then nothing is taken");
+    t_step();
+    assert_eq(srv.w, 19200, "every byte arrived");
+    assert_eq(srv.unasked, 0, "none was not asked for");
+    t_end(s);
+
+    s = t_ready(35);
+    srv = ps_of(_t_srv);
+    assert_eq(t_play(s, 0, 4801, 4), 4800, "one frame more than the room: the room");
+    t_step();
+    assert_eq(srv.w, 19200, "again every byte");
+    assert_eq(srv.wrong_bytes, 0, "and the right ones");
+    t_end(s);
+
+    # two seconds of it, from a program that writes whenever there is room
+    s = t_ready(23);
+    srv = ps_of(_t_srv);
+    var frames = 0;
+    var i = 0;
+    while (i < 2000) {
+        frames = frames + t_play(s, frames * 4, 100000, 4);
+        t_run(1);
+        i = i + 1;
+    }
+    assert(frames > 96000, "two seconds and the buffer");
+    assert_eq(srv.w, frames * 4, "as many as the program counts");
+    assert_eq(srv.wrong_bytes, 0, "each in its place");
+    assert_eq(srv.unasked + srv.bad + srv.other, 0, "nothing unasked, nothing malformed");
+    assert_eq(vani_pipewire_xrun_count(s), 0, "and it never ran empty");
+    assert_eq(vani_pipewire_state(s), 3, "it plays");
+    t_end(s);
+}
+
+fn test_room() {
+    test_group("how much a server may ask for");
+    var fd = t_server(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.missing_lie = 4194304;
+    srv.no_request = 1;
+    var s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 1000);
+    assert_eq(vani_pipewire_avail(s), 1048576, "4 MiB");
+    ps_say_request(srv, 1);
+    t_step();
+    assert_eq(vani_pipewire_avail(s), 1048576, "not one byte more");
+    ps_say_request(srv, 0xFFFFFFFF);
+    ps_say_request(srv, 0xFFFFFFFF);
+    t_step();
+    assert_eq(vani_pipewire_avail(s), 1048576, "however much it says");
+    var n = t_play(s, 0, 100000, 4);
+    assert(n > 16384, "several frames of 32 KiB in one call, as many as the socket takes");
+    assert_eq(vani_pipewire_avail(s), 0, "then it is full");
+    t_step();
+    assert_eq(vani_pipewire_avail(s), 1048576 - n, "and the room goes on from there");
+    t_step();
+    assert_eq(srv.wrong_bytes + srv.unasked, 0, "with every byte in its place");
+    t_end(s);
+
+    fd = t_server(35);
+    srv = ps_of(_t_srv);
+    srv.missing_lie = 4194303;
+    srv.no_request = 1;
+    s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 1000);
+    assert_eq(vani_pipewire_avail(s), 1048575, "one byte less: the frame is not whole");
+    ps_say_request(srv, 1);
+    t_step();
+    assert_eq(vani_pipewire_avail(s), 1048576, "the byte makes it whole");
+    t_end(s);
+
+    fd = t_server(35);
+    srv = ps_of(_t_srv);
+    srv.tlen = 0;
+    srv.missing_lie = 3;
+    srv.no_request = 1;
+    s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 1000);
+    assert_eq(vani_pipewire_avail(s), 0, "three bytes are no frame");
+    assert_eq(t_play(s, 0, 10, 4), 0, "and none is written");
+    t_end(s);
+}
+
+# A socket that takes little, and a server that reads in sips: what
+# arrives is what was written, byte for byte.
+fn test_small_socket() {
+    test_group("a socket that takes little");
+    var fd = t_server(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    var small[8];
+    store64(&small, 2304);
+    assert_eq(sys_setsockopt(fd, 1, 7, &small, 4), 0, "SO_SNDBUF");
+    srv.sip = 777;
+    var s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 48000, 2000);
+    assert(s > 0, "the opening goes through it");
+    var frames = 0;
+    var part = 0;
+    var i = 0;
+    while (i < 1500) {
+        var n = t_play(s, frames * 4, 100000, 4);
+        if (n < 0) { i = 1500; } else {
+            var p: *_VpwStream = _vpw_of(s);
+            if (p.outlen > 0) {
+                part = part + 1;
+                if (vani_pipewire_avail(s) != 0) { frames = 0 - 1000000000; }
+            }
+            frames = frames + n;
+        }
+        t_run(1);
+        i = i + 1;
+    }
+    assert(part > 100, "most writes were taken in part, and then there is no room");
+    assert(frames > 40000, "much arrived all the same");
+    assert_eq(srv.wrong_bytes, 0, "every byte in its place");
+    assert_eq(srv.bad, 0, "and every message whole between them");
+    t_end(s);
+}
+
+# ================================================================
+# Silence, floods and a program that stands still
+# ================================================================
+
+fn test_stuck_server() {
+    test_group("a server that stands still");
+    var s = t_ready(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    t_play(s, 0, 4800, 4);
+    t_run(300);
+    vani_pipewire_avail(s);
+    t_run(1);
+    vani_pipewire_avail(s);
+    _t_now = _t_now + 250 * T_MS;
+    srv.frozen = 1;
+    assert(vani_pipewire_avail(s) >= 0, "the question goes out");
+    _t_now = _t_now + 5000 * T_MS;
+    assert(vani_pipewire_avail(s) >= 0, "five seconds are allowed");
+    _t_now = _t_now + T_MS;
+    assert_eq(vani_pipewire_avail(s), VANI_PIPEWIRE_TIMEOUT, "one millisecond more is not");
+    assert_eq(vani_pipewire_state(s), 8, "the stream ended");
+    assert_eq(vani_pipewire_error(s), VANI_PIPEWIRE_TIMEOUT, "and says why");
+    assert_eq(vani_pipewire_write(s, _t_sound, 10), VANI_PIPEWIRE_TIMEOUT, "every call does");
+    t_end(s);
+
+    # wait finds it too, however long it was told to wait
+    s = t_ready(35);
+    srv = ps_of(_t_srv);
+    t_play(s, 0, 4800, 4);
+    srv.frozen = 1;
+    var t0 = _t_now;
+    _t_sleeps = 0;
+    assert_eq(vani_pipewire_wait(s, 60000), VANI_PIPEWIRE_TIMEOUT, "wait ends with it");
+    assert(_t_now - t0 <= 5600 * T_MS, "after its five seconds");
+    assert(_t_sleeps < 30, "asleep most of the time");
+    t_end(s);
+}
+
+fn test_program_stands_still() {
+    test_group("a program that stands still for a minute");
+    var fd = t_server(35);
+    var s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 0);
+    var q = 0;
+    while (q < 3) {
+        t_step();
+        _t_now = _t_now + 60000 * T_MS;
+        assert(vani_pipewire_avail(s) >= 0, "the answer was waiting: no blame for the server");
+        q = q + 1;
+    }
+    assert_eq(vani_pipewire_avail(s), 4800, "it opened after three minutes");
+    t_step();
+    _t_now = _t_now + 60000 * T_MS;
+    t_step();
+    assert_eq(t_play(s, 0, 4800, 4), 4800, "and goes on");
+    t_step();
+    _t_now = _t_now + 60000 * T_MS;
+    t_step();
+    assert(vani_pipewire_avail(s) >= 0, "also in the middle of its sound");
+    assert_eq(vani_pipewire_xrun_count(s), 1, "which ran empty");
+    t_end(s);
+
+    # The socket was full, so the question never left. After the minute it
+    # does, and the server gets its time to answer.
+    fd = t_server(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.no_request = 1;
+    srv.missing_lie = 4000000;
+    s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 1000);
+    t_step();
+    vani_pipewire_avail(s);
+    srv.frozen = 1;
+    var sent = t_play(s, 0, 200000, 4);
+    assert(sent > 0 && sent < 200000, "the socket is full");
+    _t_now = _t_now + 300 * T_MS;
+    assert_eq(vani_pipewire_avail(s), 0, "the next question waits behind the sound");
+    var p: *_VpwStream = _vpw_of(s);
+    assert(p.ask_tag > 0 && p.outlen > p.outpos, "it is asked and not sent");
+    srv.frozen = 0;
+    _t_now = _t_now + 60000 * T_MS;
+    ps_step(_t_srv, _t_now);
+    assert(vani_pipewire_avail(s) >= 0, "no blame either");
+    t_step();
+    t_run(10);
+    assert(vani_pipewire_avail(s) > 0, "and it goes on");
+    assert_eq(srv.wrong_bytes + srv.bad, 0, "with nothing torn");
+    t_end(s);
+}
+
+fn test_flood() {
+    test_group("a server that floods us");
+    var s = t_ready(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.no_request = 1;
+    var far = srv.fd;
+    var big[8];
+    store64(&big, 1048576);
+    sys_setsockopt(far, 1, 7, &big, 4);
+    # as many harmless messages as the socket holds, 35 bytes each
+    var n = 0;
+    while (n < 11000) {
+        ps_event(srv, 62);
+        pk_end(srv);
+        n = n + 1;
+    }
+    var k = sys_sendto(far, srv.out, 35 * 11000, 0x4040, 0, 0);
+    srv.outlen = 0;
+    assert(k > 16 * 16404, "more than one call may read");
+    var p: *_VpwStream = _vpw_of(s);
+    assert(vani_pipewire_avail(s) >= 0, "the call comes back");
+    assert(sys_recvfrom(p.fd, srv.last, 1000, 0x42, 0, 0) > 0, "and has left the rest where it was");
+    assert(vani_pipewire_avail(s) >= 0, "for the next one");
+    assert(sys_recvfrom(p.fd, srv.last, 1000, 0x42, 0, 0) < 0, "which took it");
+    assert_eq(vani_pipewire_state(s), 2, "the stream lives");
+
+    # an answer may lie behind all that: no blame before it was read
+    _t_now = _t_now + 300 * T_MS;
+    vani_pipewire_avail(s);
+    k = sys_sendto(far, srv.out, 35 * 11000, 0x4040, 0, 0);
+    assert(k > 16 * 16404, "the same again, with a question open");
+    _t_now = _t_now + 6000 * T_MS;
+    assert(vani_pipewire_avail(s) >= 0, "six seconds later, not everything is read yet");
+    assert_eq(vani_pipewire_avail(s), VANI_PIPEWIRE_TIMEOUT, "now it is, and no answer was in it");
+    t_end(s);
+}
+
+# A wait for room is a wait until the socket takes more.
+fn test_wait_for_the_socket() {
+    test_group("waiting for a full socket");
+    var fd = t_server(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.no_request = 1;
+    srv.missing_lie = 4000000;
+    var s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 1000);
+    t_step();
+    vani_pipewire_avail(s);
+    srv.prebuf = 1 << 40;              # it has nothing to tell us meanwhile
+    var n = t_play(s, 0, 200000, 4);
+    assert_eq(vani_pipewire_avail(s), 0, "it is full");
+    var t0 = _t_now;
+    assert_eq(vani_pipewire_wait(s, 1000), 1000000 - n, "and has room again");
+    assert(_t_now - t0 <= 2 * T_MS, "as soon as the server read");
+    t_end(s);
+}
+
+# ================================================================
+# The delay
+# ================================================================
+
+fn t_abs(a): i64 {
+    if (a < 0) { return 0 - a; }
+    return a;
+}
+
+fn test_delay() {
+    test_group("the delay, at a card that plays smoothly");
+    var s = t_ready(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    assert_eq(vani_pipewire_delay(s), 960, "before the first sound: the card's own 20 ms");
+    var frames = t_play(s, 0, 4800, 4);
+    assert_eq(vani_pipewire_delay(s), 5760, "then the queue and the card");
+    var worst = 0;
+    var back = 0;
+    var heard = 0 - 100000;
+    var i = 0;
+    while (i < 3000) {
+        t_run(1);
+        frames = frames + t_play(s, frames * 4, 100000, 4);
+        t_step();                      # an answer that is read at once is exact
+        var d = vani_pipewire_delay(s);
+        var off = t_abs(d - ps_true_delay(srv, _t_now));
+        if (i > 20 && off > worst) { worst = off; }
+        if (i > 20 && frames - d < heard) { back = back + 1; }
+        heard = frames - d;
+        i = i + 1;
+    }
+    assert(worst <= 1, "within one frame of what the card knows");
+    assert_eq(back, 0, "what is heard never goes backwards");
+    t_end(s);
+
+    test_group("the delay, at a server that looks at the clock once a cycle");
+    s = t_ready(35);
+    srv = ps_of(_t_srv);
+    srv.cycle = 21333333;
+    frames = t_play(s, 0, 4800, 4);
+    t_run(200);
+    frames = frames + t_play(s, frames * 4, 100000, 4);
+    var last = 0;
+    var jump = 0;
+    i = 0;
+    while (i < 4000) {
+        t_run(1);
+        frames = frames + t_play(s, frames * 4, 100000, 4);
+        var now = frames - vani_pipewire_delay(s);
+        # it should go on by 48 frames in each millisecond
+        if (i > 20 && t_abs(now - last - 48) > jump) { jump = t_abs(now - last - 48); }
+        last = now;
+        i = i + 1;
+    }
+    assert(jump <= 1024 / 8 + 2, "its answers are off by up to 1,024 frames, and no step is over an eighth of that");
+    t_end(s);
+}
+
+# A stream that plays, with no question open and the card 20 ms behind.
+fn t_playing(): i64 {
+    var s = t_ready(35);
+    t_step();
+    vani_pipewire_avail(s);
+    t_play(s, 0, 4800, 4);
+    t_step();
+    vani_pipewire_avail(s);
+    t_step();
+    vani_pipewire_avail(s);
+    return s;
+}
+
+fn test_delay_changes() {
+    test_group("what moves the delay, and what does not");
+    var s = t_ready(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    t_step();
+    vani_pipewire_avail(s);
+    t_play(s, 0, 4800, 4);
+    t_step();
+    assert_eq(vani_pipewire_delay(s), 5760, "the start alone changes nothing");
+    t_end(s);
+
+    # the server answers 10 ms after the question, and we read it 10 ms later
+    s = t_playing();
+    srv = ps_of(_t_srv);
+    _t_now = _t_now + 250 * T_MS;
+    srv.tlen = 48000;
+    srv.no_request = 1;
+    srv.w = srv.w + 96000;
+    srv.run = 0;
+    vani_pipewire_avail(s);
+    ps_step(_t_srv, _t_now);
+    vani_pipewire_avail(s);
+    ps_step(_t_srv, _t_now);
+    vani_pipewire_avail(s);
+    _t_now = _t_now + 250 * T_MS;
+    vani_pipewire_avail(s);
+    _t_now = _t_now + 10 * T_MS;
+    ps_step(_t_srv, _t_now);
+    var then = ps_true_delay(srv, _t_now);
+    _t_now = _t_now + 10 * T_MS;
+    var p: *_VpwStream = _vpw_of(s);
+    p.calm = 0;
+    assert(t_abs(vani_pipewire_delay(s) - (then - 480)) <= 1, "an answer is about the middle of its way");
+    t_end(s);
+
+    # another card behind the same stream: 30 ms more
+    s = t_playing();
+    srv = ps_of(_t_srv);
+    t_run(260);
+    t_play(s, 19200, 4800, 4);
+    t_run(20);
+    vani_pipewire_avail(s);
+    t_step();
+    vani_pipewire_avail(s);
+    srv.card_us = 50000;
+    ps_say_moved(srv, 0);
+    t_step();
+    vani_pipewire_avail(s);
+    t_step();
+    assert(t_abs(vani_pipewire_delay(s) - ps_true_delay(srv, _t_now)) <= 1, "a move is taken at once");
+    srv.card_us = 200000;
+    t_run(50);
+    t_play(s, 38400, 2400, 4);
+    _t_now = _t_now + 250 * T_MS;
+    srv.took = srv.took + 48000;
+    srv.w = srv.w + 48000;
+    vani_pipewire_avail(s);
+    t_step();
+    assert(t_abs(vani_pipewire_delay(s) - ps_true_delay(srv, _t_now)) <= 1, "and so is a big difference");
+    t_end(s);
+
+    # suspended in the middle of its sound: time stands still
+    s = t_playing();
+    srv = ps_of(_t_srv);
+    t_run(10);
+    ps_say_suspended(srv, 1);
+    ps_flush(srv);
+    srv.frozen = 1;
+    var d = vani_pipewire_delay(s);
+    _t_now = _t_now + 100 * T_MS;
+    assert_eq(vani_pipewire_delay(s), d, "nothing is heard while it is suspended");
+    t_end(s);
+
+    # empty, and later than we thought
+    s = t_playing();
+    srv = ps_of(_t_srv);
+    _t_now = _t_now + 200 * T_MS;
+    ps_step(_t_srv, _t_now);
+    srv.frozen = 1;
+    vani_pipewire_avail(s);
+    t_play(s, 19200, 4800, 4);
+    assert(vani_pipewire_delay(s) >= 4800, "what was written after the gap is all ahead");
+    t_end(s);
+}
+
+fn test_lying_delay() {
+    test_group("a delay that cannot be");
+    var s = t_ready(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.card_us = 0 - 1;
+    vani_pipewire_avail(s);
+    t_step();
+    _t_now = _t_now + 300 * T_MS;
+    vani_pipewire_avail(s);
+    t_step();
+    assert_eq(vani_pipewire_delay(s), 480000, "2^64 - 1 microseconds: ten seconds");
+    srv.card_us = 0;
+    srv.w = 0x7FFFFFFFFFFFFFF0;
+    srv.r = 0;
+    srv.stream = 0;
+    _t_now = _t_now + 300 * T_MS;
+    vani_pipewire_avail(s);
+    t_step();
+    assert_eq(vani_pipewire_delay(s), 1048576, "2^63 bytes in the queue: 4 MiB");
+    srv.w = 0;
+    srv.r = 1000;
+    srv.card_us = 20000;
+    _t_now = _t_now + 300 * T_MS;
+    vani_pipewire_avail(s);
+    t_step();
+    assert_eq(vani_pipewire_delay(s), 960, "more read than written: nothing but the card");
+    srv.w = 0x7FFFFFFFFFFFFFFF;
+    srv.r = 0 - 0x7FFFFFFFFFFFFFFF;
+    _t_now = _t_now + 300 * T_MS;
+    vani_pipewire_avail(s);
+    t_step();
+    var d = vani_pipewire_delay(s);
+    assert(d >= 0 && d <= 1048576, "a difference that does not fit into a number");
+    t_end(s);
+}
+
+# ================================================================
+# States
+# ================================================================
+
+fn test_running_empty() {
+    test_group("running empty");
+    var s = t_ready(35);
+    assert_eq(vani_pipewire_state(s), 2, "silent");
+    t_play(s, 0, 4800, 4);
+    assert_eq(vani_pipewire_state(s), 2, "still, until the server says that it started");
+    t_step();
+    assert_eq(vani_pipewire_state(s), 3, "playing");
+    t_run(150);
+    assert_eq(vani_pipewire_state(s), 4, "empty after a tenth of a second");
+    assert_eq(vani_pipewire_xrun_count(s), 1, "counted");
+    assert_eq(vani_pipewire_avail(s), 4800, "there is room for all of it");
+    t_run(300);
+    vani_pipewire_avail(s);
+    t_step();
+    assert_eq(vani_pipewire_state(s), 4, "the answer that it does not play does not hide it");
+    assert_eq(vani_pipewire_delay(s), 960, "nothing but the card is between us and the ear");
+    assert_eq(t_play(s, 19200, 4800, 4), 4800, "writing goes on, and nothing has to be repaired");
+    t_step();
+    assert_eq(vani_pipewire_state(s), 3, "it plays again");
+    assert_eq(vani_pipewire_xrun_count(s), 1, "and that was one");
+    t_end(s);
+}
+
+fn test_drain() {
+    test_group("the end of a sound");
+    var s = t_ready(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    assert_eq(vani_pipewire_drain(s), 1, "nothing was written: nothing is left");
+    assert_eq(srv.drain, 0 - 1, "and nobody was asked");
+    t_play(s, 0, 1000, 4);
+    t_run(500);
+    assert_eq(vani_pipewire_state(s), 2, "a sound shorter than the buffer does not start");
+    assert_eq(vani_pipewire_drain(s), 0, "until the server hears that no more comes");
+    assert_eq(vani_pipewire_state(s), 5, "draining");
+    var asked = srv.asked;
+    vani_pipewire_drain(s);
+    vani_pipewire_drain(s);
+    t_step();
+    assert(srv.asked <= asked + 2, "asked three times, it says it once");
+    assert_eq(vani_pipewire_drain(s), 0, "now it is being heard");
+    t_run(10);
+    assert_eq(vani_pipewire_drain(s), 0, "for 21 ms");
+    t_run(15);
+    assert_eq(vani_pipewire_drain(s), 1, "and then it was");
+    assert_eq(vani_pipewire_drain(s), 1, "for good");
+    assert_eq(vani_pipewire_state(s), 2, "ready and silent");
+    # PipeWire says UNDERFLOW after a drain
+    ps_say_underflow(srv);
+    t_step();
+    assert_eq(vani_pipewire_state(s), 2, "an empty stream after a drain");
+    assert_eq(vani_pipewire_xrun_count(s), 0, "has not run empty");
+    # the next sound
+    assert_eq(t_play(s, 4000, 1000, 4), 1000, "the stream is still good");
+    assert_eq(vani_pipewire_drain(s), 0, "and is asked again");
+    t_run(3);
+    assert_eq(t_play(s, 8000, 1000, 4), 1000, "more came in the middle of a drain");
+    assert_eq(vani_pipewire_state(s), 3, "which takes it back");
+    t_run(60);
+    vani_pipewire_avail(s);
+    assert_eq(vani_pipewire_drain(s), 0, "so this asks once more");
+    t_step();
+    assert_eq(vani_pipewire_drain(s), 1, "and everything was heard");
+    assert_eq(srv.r, 12000, "all three of them");
+    t_end(s);
+
+    # an ERROR for an answer: nothing is left to wait for
+    s = t_ready(35);
+    srv = ps_of(_t_srv);
+    t_play(s, 0, 1000, 4);
+    vani_pipewire_drain(s);
+    srv.stream = 0;
+    t_step();
+    ps_error(srv, srv.drain, 19);
+    t_step();
+    assert_eq(vani_pipewire_drain(s), 1, "a server that cannot drain");
+    t_end(s);
+}
+
+fn test_events() {
+    test_group("what the server tells us");
+    var s = t_ready(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.no_request = 1;
+    ps_say_suspended(srv, 1);
+    t_step();
+    assert_eq(vani_pipewire_state(s), 7, "suspended");
+    assert_eq(vani_pipewire_error(s), 0, "is no error");
+    ps_say_suspended(srv, 0);
+    t_step();
+    assert_eq(vani_pipewire_state(s), 2, "and goes by");
+
+    # a packet that comes in two pieces, behind others
+    var room = vani_pipewire_avail(s);
+    srv.drip = 50;
+    ps_say_request(srv, 4);
+    ps_say_buffer(srv);
+    ps_say_request(srv, 8);
+    ps_say_buffer(srv);
+    ps_say_request(srv, 16);
+    var i = 0;
+    while (i < 10) {
+        ps_flush(srv);
+        vani_pipewire_avail(s);
+        i = i + 1;
+    }
+    srv.drip = 0;
+    assert_eq(vani_pipewire_avail(s), room + 7, "five messages in pieces of 50 bytes");
+
+    srv.tlen = 40000;
+    ps_say_moved(srv, 0);
+    t_step();
+    vani_pipewire_avail(s);
+    assert_eq(vani_pipewire_buffer_frames(s), 10000, "another output with another buffer");
+    ps_say_moved(srv, 1);
+    t_step();
+    assert_eq(vani_pipewire_state(s), 7, "or one that is suspended");
+    ps_say_moved(srv, 0);
+    srv.tlen = 0xFFFFFFFF;
+    ps_say_buffer(srv);
+    t_step();
+    assert_eq(vani_pipewire_state(s), 2, "or not");
+    assert_eq(vani_pipewire_buffer_frames(s), 1048576, "a buffer is never more than 4 MiB");
+
+    # about another stream, and things that we do not know
+    pk_open(srv);
+    pk_u32(srv, 64);
+    pk_u32(srv, 0xFFFFFFFF);
+    pk_u32(srv, 8);
+    pk_end(srv);
+    var cmd = 0;
+    while (cmd < 130) {
+        if (cmd != 61 && cmd != 64 && cmd != 76 && cmd != 78 && cmd != 94 && cmd != 0 && cmd != 2) {
+            ps_event(srv, cmd);
+            pk_end(srv);
+        }
+        cmd = cmd + 1;
+    }
+    pk_open(srv);
+    pk_u32(srv, 91);
+    pk_u32(srv, 0xFFFFFFFF);
+    pk_end(srv);
+    t_step();
+    assert_eq(vani_pipewire_error(s), 0, "another stream's end, 123 other commands and one without a stream");
+    assert(vani_pipewire_avail(s) >= 0, "are passed over");
+
+    ps_say_killed(srv);
+    t_step();
+    assert_eq(vani_pipewire_avail(s), VANI_PIPEWIRE_GONE, "the mixer can end our stream");
+    assert_eq(vani_pipewire_state(s), 8, "gone");
+    t_end(s);
+}
+
+# An event that ends too early ends the stream: it breaks the rules.
+fn t_short_event(cmd): i64 {
+    var s = t_ready(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    ps_event(srv, cmd);
+    pk_end(srv);
+    t_step();
+    var e = vani_pipewire_avail(s);
+    t_end(s);
+    return e;
+}
+
+fn test_short_events() {
+    test_group("messages without their values");
+    assert_eq(t_short_event(61), VANI_PIPEWIRE_PROTOCOL, "REQUEST without a number");
+    assert_eq(t_short_event(76), VANI_PIPEWIRE_PROTOCOL, "SUSPENDED without its word");
+    assert_eq(t_short_event(78), VANI_PIPEWIRE_PROTOCOL, "MOVED to nowhere");
+    assert_eq(t_short_event(94), VANI_PIPEWIRE_PROTOCOL, "a buffer without a size");
+    var s = t_ready(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    pk_open(srv);
+    pk_u32(srv, 2);
+    pk_end(srv);
+    t_step();
+    assert_eq(vani_pipewire_avail(s), VANI_PIPEWIRE_PROTOCOL, "a command without a tag");
+    t_end(s);
+    s = t_ready(35);
+    srv = ps_of(_t_srv);
+    pk_open(srv);
+    pk_u32(srv, 0);
+    pk_u32(srv, 900);
+    pk_end(srv);
+    t_step();
+    assert_eq(vani_pipewire_avail(s), VANI_PIPEWIRE_PROTOCOL, "an ERROR without a code");
+    t_end(s);
+    s = t_ready(35);
+    srv = ps_of(_t_srv);
+    pk_open(srv);
+    pk_u32(srv, 1);
+    pk_end_as(srv, 7, 0);
+    t_step();
+    assert_eq(vani_pipewire_avail(s), VANI_PIPEWIRE_PROTOCOL, "sound to us");
+    t_end(s);
+    s = t_ready(35);
+    srv = ps_of(_t_srv);
+    pk_open(srv);
+    pk_u32(srv, 1);
+    pk_end_as(srv, 0xFFFFFFFF, 0x80000000);
+    t_step();
+    assert_eq(vani_pipewire_avail(s), VANI_PIPEWIRE_PROTOCOL, "shared memory to us");
+    t_end(s);
+}
+
+# What the server answers when it is asked for the delay.
+fn t_delay_error(code): i64 {
+    var s = t_ready(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.stream = 0;
+    _t_now = _t_now + 300 * T_MS;
+    srv.frozen = 1;
+    vani_pipewire_avail(s);
+    var p: *_VpwStream = _vpw_of(s);
+    srv.frozen = 0;
+    ps_error(srv, p.ask_tag, code);
+    ps_flush(srv);
+    var e = vani_pipewire_avail(s);
+    if (e >= 0) {
+        # it is asked again, and not at once
+        var asked = srv.asked;
+        vani_pipewire_avail(s);
+        ps_step(_t_srv, _t_now);
+        vani_pipewire_avail(s);
+        ps_step(_t_srv, _t_now);
+        if (srv.asked > asked + 2) { e = 0 - 1000; }
+        _t_now = _t_now + 300 * T_MS;
+        vani_pipewire_avail(s);
+        ps_step(_t_srv, _t_now);
+        if (srv.asked <= asked) { e = 0 - 1001; }
+    }
+    t_end(s);
+    return e;
+}
+
+fn test_delay_refused() {
+    test_group("the delay is refused");
+    assert_eq(t_delay_error(19), 4800, "not supported: asked again later");
+    assert_eq(t_delay_error(5), VANI_PIPEWIRE_GONE, "no such stream: it is gone");
+}
+
+# A server that only stopped to read: it will never hear us again.
+fn test_deaf_server() {
+    test_group("a server that does not read any more");
+    var s = t_ready(35);
+    var srv: *PretendServer = ps_of(_t_srv);
+    ps_say_request(srv, 400);
+    ps_flush(srv);
+    sock_shutdown(srv.fd, 0);
+    assert(t_play(s, 0, 100, 4) >= 0, "the write does not end the program");
+    assert_eq(vani_pipewire_avail(s), VANI_PIPEWIRE_GONE, "the next call says that it is gone");
+    t_end(s);
+    s = t_ready(35);
+    srv = ps_of(_t_srv);
+    ps_error(srv, 5, 1);
+    ps_say_killed(srv);
+    ps_flush(srv);
+    ps_close(_t_srv);
+    t_play(s, 0, 100, 4);
+    assert_eq(vani_pipewire_avail(s), VANI_PIPEWIRE_GONE, "what it said before it went was read");
+    t_end(s);
+}
+
+fn test_wait() {
+    test_group("wait");
+    var s = t_ready(35);
+    var t0 = _t_now;
+    assert_eq(vani_pipewire_wait(s, 1000), 4800, "there is room: at once");
+    assert_eq(_t_now, t0, "without a moment's sleep");
+    t_play(s, 0, 4800, 4);
+    _t_sleeps = 0;
+    var n = vani_pipewire_wait(s, 1000);
+    assert(n > 0 && n < 4800, "until the card took some");
+    assert(_t_now - t0 <= 30 * T_MS, "which takes 20 ms");
+    assert(_t_sleeps <= 5, "asleep, not spinning");
+    t_play(s, 19200, n, 4);
+    t0 = _t_now;
+    assert_eq(vani_pipewire_wait(s, 5), 0, "no room within 5 ms");
+    assert_eq(_t_now - t0, 5 * T_MS, "and 5 ms it was");
+    assert_eq(vani_pipewire_wait(s, 0), 0, "0 does not wait");
+    assert_eq(vani_pipewire_wait(s, 0 - 1), VANI_PIPEWIRE_INVALID, "less than 0 is no time");
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.no_request = 1;
+    t0 = _t_now;
+    _t_sleeps = 0;
+    assert_eq(vani_pipewire_wait(s, 2000), 0, "a server that asks for nothing");
+    assert_eq(_t_now - t0, 2000 * T_MS, "two seconds");
+    assert(_t_sleeps < 40, "asleep");
+    ps_close(_t_srv);
+    assert_eq(vani_pipewire_wait(s, 1000), VANI_PIPEWIRE_GONE, "a server that goes meanwhile");
+    t_end(s);
+}
+
+fn t_every_call(s, want, what) {
+    assert_eq(vani_pipewire_avail(s), want, what);
+    assert_eq(vani_pipewire_write(s, _t_sound, 1), want, what);
+    assert_eq(vani_pipewire_write(s, 0, 0 - 1), want, what);
+    assert_eq(vani_pipewire_wait(s, 10), want, what);
+    assert_eq(vani_pipewire_delay(s), want, what);
+    assert_eq(vani_pipewire_drain(s), want, what);
+    assert_eq(vani_pipewire_error(s), want, what);
+}
+
+fn test_the_end() {
+    test_group("the end of a stream");
+    var s = t_ready(35);
+    ps_close(_t_srv);
+    t_every_call(s, VANI_PIPEWIRE_GONE, "the first error stays");
+    assert_eq(vani_pipewire_state(s), 8, "gone");
+    assert_eq(vani_pipewire_xrun_count(s), 0, "the count can still be read");
+    assert_eq(vani_pipewire_buffer_frames(s), 4800, "and the buffer");
+    assert_eq(vani_pipewire_close(s), 0, "close");
+    t_every_call(s, VANI_PIPEWIRE_INVALID, "after close");
+    assert_eq(vani_pipewire_state(s), VANI_PIPEWIRE_INVALID, "the state of a closed stream");
+    assert_eq(vani_pipewire_xrun_count(s), VANI_PIPEWIRE_INVALID, "its count");
+    assert_eq(vani_pipewire_buffer_frames(s), VANI_PIPEWIRE_INVALID, "its buffer");
+    assert_eq(vani_pipewire_close(s), 0, "a second close does nothing");
+    t_end(s);
+    t_every_call(0, VANI_PIPEWIRE_INVALID, "no stream");
+    assert_eq(vani_pipewire_close(0), 0, "closing none");
+    t_every_call(VANI_PIPEWIRE_NOBODY, VANI_PIPEWIRE_INVALID, "what a failed open answered");
+    assert_eq(vani_pipewire_state(VANI_PIPEWIRE_NOBODY), VANI_PIPEWIRE_INVALID, "has no state");
+    assert_eq(vani_pipewire_close(VANI_PIPEWIRE_NOBODY), 0, "and is closed");
+    # a good stream, closed by us
+    s = t_ready(35);
+    vani_pipewire_close(s);
+    ps_step(_t_srv, _t_now);
+    assert_eq(ps_step(_t_srv, _t_now), 0, "the server sees that we went");
+    t_end(s);
+}
+
+fn test_many_streams() {
+    test_group("streams after and beside each other");
+    var i = 0;
+    while (i < 3) {
+        var s = t_ready(35);
+        assert_eq(t_play(s, 0, 4800, 4), 4800, "one after the other");
+        t_run(5);
+        t_end(s);
+        i = i + 1;
+    }
+    var a = t_ready(35);
+    _t_srv2 = _t_srv;
+    var b = t_open_as(t_server(23), 44100, 1, SND_PCM_FORMAT_FLOAT_LE, 0, 1000);
+    var sa: *PretendServer = ps_of(_t_srv2);
+    var sb: *PretendServer = ps_of(_t_srv);
+    var fa = 0;
+    var fb = 0;
+    i = 0;
+    while (i < 1000) {
+        fa = fa + t_play(a, fa * 4, 100000, 4);
+        fb = fb + t_play(b, fb * 4, 100000, 4);
+        t_run(1);
+        i = i + 1;
+    }
+    assert(sa.w == fa * 4 && sb.w == fb * 4, "two at a time, each with its own count");
+    assert_eq(sa.wrong_bytes + sb.wrong_bytes + sa.bad + sb.bad, 0, "and its own sound");
+    vani_pipewire_close(a);
+    t_run(300);
+    assert(vani_pipewire_avail(b) >= 0, "the one does not need the other");
+    ps_free(_t_srv2);
+    _t_srv2 = 0;
+    t_end(b);
+}
+
+fn test_names() {
+    test_group("names and numbers");
+    assert_eq(_vpw_wire_fmt(SND_PCM_FORMAT_S16_LE), 3, "S16_LE");
+    assert_eq(_vpw_wire_fmt(SND_PCM_FORMAT_FLOAT_LE), 5, "FLOAT_LE");
+    assert_streq(vani_pipewire_err_name(0), "none", "no error");
+    assert_streq(vani_pipewire_err_name(VANI_PIPEWIRE_NOBODY), "no sound server", "-2");
+    assert_streq(vani_pipewire_err_name(VANI_PIPEWIRE_NO_OUTPUT), "the sound server has no output", "-6");
+    assert_streq(vani_pipewire_err_name(VANI_PIPEWIRE_NO_MEMORY), "no memory", "-12");
+    assert_streq(vani_pipewire_err_name(VANI_PIPEWIRE_REFUSED), "the sound server refused", "-13");
+    assert_streq(vani_pipewire_err_name(VANI_PIPEWIRE_GONE), "the sound server ended the stream", "-19");
+    assert_streq(vani_pipewire_err_name(VANI_PIPEWIRE_INVALID), "invalid argument or closed stream", "-22");
+    assert_streq(vani_pipewire_err_name(VANI_PIPEWIRE_UNSUPPORTED), "not on this system", "-38");
+    assert_streq(vani_pipewire_err_name(VANI_PIPEWIRE_PROTOCOL), "the sound server broke the protocol", "-71");
+    assert_streq(vani_pipewire_err_name(VANI_PIPEWIRE_TIMEOUT), "the sound server did not answer", "-110");
+    assert_streq(vani_pipewire_err_name(5), "unknown", "anything else");
+}
+
+# How many descriptors are open.
+fn t_open_fds(): i64 {
+    var n = 0;
+    var fd = 0;
+    while (fd < 256) {
+        if (sys_fcntl(fd, 1, 0) >= 0) { n = n + 1; }      # F_GETFD
+        fd = fd + 1;
+    }
+    return n;
+}
+
+fn main(): i64 {
+    alloc_init();
+    _t_sound = alloc(1048576);
+    var fds = t_open_fds();
+    test_our_messages();
+    test_longest_message();
+    test_readers();
+    test_cut();
+    test_short_answers();
+    test_arguments();
+    test_versions();
+    test_bad_openings();
+    test_other_format();
+    test_no_memory();
+    test_byte_by_byte();
+    test_open_without_waiting();
+    test_write();
+    test_room();
+    test_small_socket();
+    test_stuck_server();
+    test_program_stands_still();
+    test_flood();
+    test_wait_for_the_socket();
+    test_delay();
+    test_delay_changes();
+    test_lying_delay();
+    test_running_empty();
+    test_drain();
+    test_events();
+    test_short_events();
+    test_delay_refused();
+    test_deaf_server();
+    test_wait();
+    test_the_end();
+    test_many_streams();
+    test_names();
+    test_group("nothing is left behind");
+    assert_eq(t_open_fds(), fds, "no descriptor");
+    assert_eq(_h_twice, 0, "no block was freed twice");
+    # what stays by design: the handle of each stream that was opened and closed
+    assert(_h_live < 100, "no buffer");
+    return assert_summary();
+}
+
+var r = main();
+sys_exit(r);

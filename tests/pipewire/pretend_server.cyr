@@ -1,0 +1,691 @@
+# tests/pipewire/pretend_server.cyr — a sound server that plays nothing
+#
+# The server's side of PulseAudio's native protocol for one client, with a
+# pretend card behind it, for the tests of the module vani-pipewire. It
+# opens no device and makes no sound: it counts the bytes that came and
+# takes them off at the stream's rate by the clock that the caller gives.
+#
+# It shares no code with src/pipewire_wire.cyr, on purpose: a mistake in
+# the one would else be the same mistake in the other. The real libpulse
+# client plays against it too (scripts/pipewire-pacat.sh), and that client
+# is strict.
+#
+# `ps_step(srv, now)` reads what is there, answers it, lets the card play
+# on, and sends. It never waits. What a server may do wrong is set in the
+# fields below `part`.
+
+struct PretendServer {
+    fd: i64;
+    version: i64;        # what it says it speaks, with flags
+    eff: i64;            # what both speak
+    inb: i64;
+    inlen: i64;
+    out: i64;            # what it has to say
+    outpos: i64;
+    outlen: i64;
+    asked: i64;          # messages that came
+    last: i64;           # the last one: its bytes (a copy) and its length
+    lastlen: i64;
+    bad: i64;            # the client broke the protocol (this many times)
+    other: i64;          # frames of sound for a stream that is not there
+
+    # the stream and the card
+    stream: i64;         # 1 once it was made
+    wire_fmt: i64;
+    channels: i64;
+    rate: i64;
+    bpf: i64;
+    tlen: i64;           # bytes to hold ahead
+    minreq: i64;
+    prebuf: i64;
+    w: i64;              # bytes that came
+    r: i64;              # bytes that the card took
+    req: i64;            # bytes asked for and not come
+    run: i64;            # 1: the card plays this stream
+    t0: i64;             # since when, and how many bytes since then
+    took: i64;
+    drain: i64;          # the tag of an open drain, or -1
+    card_us: i64;        # the delay behind the queue
+    cycle: i64;          # ns; 0: it plays smoothly, else it takes a piece each cycle
+    cycle_at: i64;       # when it took the last one
+    wrong_bytes: i64;    # bytes that are not ps_pattern of their place
+    blocks: i64;
+    biggest: i64;
+    unasked: i64;        # bytes that came and were never asked for
+
+    # what it does wrong; 0 everywhere is a good server
+    part: i64;           # one of PretendPart ...
+    at: i64;             # ... at this question (1 AUTH, 2 NAME, 3 CREATE)
+    code: i64;           # the code of an ERROR
+    rate_lie: i64;       # what CREATE answers in place of the truth
+    fmt_lie: i64;
+    chan_lie: i64;
+    map_lie: i64;
+    no_name: i64;        # 1: it has no name for the output (PipeWire does that)
+    missing_lie: i64;    # bytes that it asks for at first, 0: the truth
+    drip: i64;           # bytes that it sends in a step, 0: all
+    cut: i64;            # it closes after this many bytes, 0: never
+    sent: i64;
+    sip: i64;            # bytes that it reads in a step, 0: all
+    frozen: i64;         # 1: it does nothing at all
+    no_request: i64;     # 1: it never asks for more
+}
+
+enum PretendPart {
+    PS_GOOD = 0;
+    PS_ERROR = 1;         # an ERROR in place of the answer
+    PS_MUTE = 2;          # no answer
+    PS_CLOSE = 3;         # it closes the connection
+    PS_ERROR_CLOSE = 4;   # an ERROR, and then it closes
+    PS_WRONG_TAG = 5;     # an answer to another question, and no other
+    PS_EVENT_FIRST = 6;   # events before the answer
+    PS_SHORT_REPLY = 7;   # an answer without its values
+}
+
+enum PretendCap {
+    PS_IN_CAP = 200000;
+    PS_OUT_CAP = 400000;
+}
+
+fn ps_pattern(i): i64 {
+    return (i * 31 + (i >> 8) * 7 + (i >> 15)) & 255;
+}
+
+# A whole run of the pattern, for the program that plays it.
+fn ps_fill(buf, from, n): i64 {
+    var i = 0;
+    while (i < n) {
+        store8(buf + i, ps_pattern(from + i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ps_of(s): *PretendServer {
+    return s;
+}
+
+fn ps_new(fd, version): i64 {
+    var h = fl_alloc(sizeof(PretendServer));
+    memset(h, 0, sizeof(PretendServer));
+    var s: *PretendServer = ps_of(h);
+    s.fd = fd;
+    s.version = version;
+    s.inb = fl_alloc(PS_IN_CAP);
+    s.out = fl_alloc(PS_OUT_CAP);
+    s.last = fl_alloc(PS_IN_CAP);
+    s.drain = 0 - 1;
+    s.card_us = 20000;
+    return h;
+}
+
+fn ps_close(h): i64 {
+    var s: *PretendServer = ps_of(h);
+    if (s.fd >= 0) { sys_close(s.fd); }
+    s.fd = 0 - 1;
+    return 0;
+}
+
+fn ps_free(h): i64 {
+    var s: *PretendServer = ps_of(h);
+    ps_close(h);
+    fl_free(s.inb);
+    fl_free(s.out);
+    fl_free(s.last);
+    fl_free(h);
+    return 0;
+}
+
+# ================================================================
+# What it says. pk_* write one value at the end of a packet.
+# ================================================================
+
+var _pk_start = 0;     # where the head of the packet in the making lies
+
+fn pk_byte(s: *PretendServer, b): i64 {
+    store8(s.out + s.outlen, b);
+    s.outlen = s.outlen + 1;
+    return 0;
+}
+
+fn pk_be(s: *PretendServer, v, n): i64 {
+    var k = n - 1;
+    while (k >= 0) {
+        pk_byte(s, (v >> (k * 8)) & 255);
+        k = k - 1;
+    }
+    return 0;
+}
+
+fn pk_open(s: *PretendServer): i64 {
+    if (s.outpos == s.outlen) {
+        s.outpos = 0;
+        s.outlen = 0;
+    }
+    _pk_start = s.outlen;
+    s.outlen = s.outlen + 20;
+    return 0;
+}
+
+fn pk_u32(s: *PretendServer, v): i64 {
+    pk_byte(s, 'L');
+    return pk_be(s, v, 4);
+}
+
+fn pk_64(s: *PretendServer, kind, v): i64 {
+    pk_byte(s, kind);
+    return pk_be(s, v, 8);
+}
+
+fn pk_bool(s: *PretendServer, v): i64 {
+    if (v != 0) { return pk_byte(s, '1'); }
+    return pk_byte(s, '0');
+}
+
+fn pk_text(s: *PretendServer, t): i64 {
+    if (t == 0) { return pk_byte(s, 'N'); }
+    pk_byte(s, 't');
+    var i = 0;
+    while (load8(t + i) != 0) {
+        pk_byte(s, load8(t + i));
+        i = i + 1;
+    }
+    return pk_byte(s, 0);
+}
+
+# Close the packet for `chan` (0xFFFFFFFF is a message) with these flags.
+fn pk_end_as(s: *PretendServer, chan, flags): i64 {
+    var end = s.outlen;
+    s.outlen = _pk_start;
+    pk_be(s, end - _pk_start - 20, 4);
+    pk_be(s, chan, 4);
+    pk_be(s, 0, 8);
+    pk_be(s, flags, 4);
+    s.outlen = end;
+    return 0;
+}
+
+fn pk_end(s: *PretendServer): i64 {
+    return pk_end_as(s, 0xFFFFFFFF, 0);
+}
+
+fn ps_reply(s: *PretendServer, tag): i64 {
+    pk_open(s);
+    pk_u32(s, 2);
+    return pk_u32(s, tag);
+}
+
+fn ps_error(s: *PretendServer, tag, code): i64 {
+    pk_open(s);
+    pk_u32(s, 0);
+    pk_u32(s, tag);
+    pk_u32(s, code);
+    return pk_end(s);
+}
+
+# A message about the stream, without an answer.
+fn ps_event(s: *PretendServer, cmd): i64 {
+    pk_open(s);
+    pk_u32(s, cmd);
+    pk_u32(s, 0xFFFFFFFF);
+    return pk_u32(s, 7);
+}
+
+fn ps_say_request(s: *PretendServer, n): i64 {
+    ps_event(s, 61);
+    pk_u32(s, n);
+    return pk_end(s);
+}
+
+fn ps_say_underflow(s: *PretendServer): i64 {
+    ps_event(s, 63);
+    if (s.eff >= 23) { pk_64(s, 'r', s.r); }
+    return pk_end(s);
+}
+
+fn ps_say_started(s: *PretendServer): i64 {
+    ps_event(s, 86);
+    return pk_end(s);
+}
+
+fn ps_say_killed(s: *PretendServer): i64 {
+    ps_event(s, 64);
+    return pk_end(s);
+}
+
+fn ps_say_suspended(s: *PretendServer, on): i64 {
+    ps_event(s, 76);
+    pk_bool(s, on);
+    return pk_end(s);
+}
+
+fn ps_buffer_values(s: *PretendServer): i64 {
+    pk_u32(s, 4194304);
+    pk_u32(s, s.tlen);
+    pk_u32(s, s.prebuf);
+    return pk_u32(s, s.minreq);
+}
+
+fn ps_say_moved(s: *PretendServer, suspended): i64 {
+    ps_event(s, 78);
+    pk_u32(s, 3);
+    pk_text(s, "another output");
+    pk_bool(s, suspended);
+    ps_buffer_values(s);
+    pk_64(s, 'U', s.card_us);
+    return pk_end(s);
+}
+
+fn ps_say_buffer(s: *PretendServer): i64 {
+    ps_event(s, 94);
+    ps_buffer_values(s);
+    pk_64(s, 'U', s.card_us);
+    return pk_end(s);
+}
+
+# ================================================================
+# The card
+# ================================================================
+
+fn ps_bytes_in(s: *PretendServer, ns): i64 {
+    return ns / 1000 * s.rate / 1000000 * s.bpf;
+}
+
+# Let it play up to `now`.
+fn ps_card(s: *PretendServer, now): i64 {
+    if (s.stream == 0) { return 0; }
+    if (s.run == 1) {
+        var due = 0;
+        if (s.cycle == 0) {
+            due = ps_bytes_in(s, now - s.t0);
+        } else {
+            while (s.cycle_at + s.cycle <= now) { s.cycle_at = s.cycle_at + s.cycle; }
+            due = ps_bytes_in(s, s.cycle_at - s.t0) + ps_bytes_in(s, s.cycle);
+        }
+        var step = due - s.took;
+        var all = 0;
+        if (step > s.w - s.r) {
+            step = s.w - s.r;
+            all = 1;
+        }
+        s.r = s.r + step;
+        s.took = s.took + step;
+        if (all == 1) {
+            s.run = 0;
+            if (s.drain >= 0) {
+                ps_reply(s, s.drain);
+                pk_end(s);
+                s.drain = 0 - 1;
+            } else {
+                ps_say_underflow(s);
+            }
+        }
+    } else {
+        if (s.w - s.r > 0 && (s.w - s.r >= s.prebuf || s.drain >= 0)) {
+            s.run = 1;
+            s.t0 = now;
+            s.cycle_at = now;
+            s.took = 0;
+            ps_say_started(s);
+        } else {
+            if (s.w == s.r && s.drain >= 0) {
+                ps_reply(s, s.drain);
+                pk_end(s);
+                s.drain = 0 - 1;
+            }
+        }
+    }
+    var miss = s.tlen - s.req - (s.w - s.r);
+    if (miss >= s.minreq && s.no_request == 0) {
+        s.req = s.req + miss;
+        ps_say_request(s, miss);
+    }
+    return 0;
+}
+
+# In how many frames the next byte that comes will be heard, as the card
+# knows it. (A smooth card: with cycles the truth lies between two answers.)
+fn ps_true_delay(s: *PretendServer, now): i64 {
+    var q = s.w - s.r;
+    if (s.run == 1) { q = s.w - (s.r + ps_bytes_in(s, now - s.t0) - s.took); }
+    return q / s.bpf + s.card_us * s.rate / 1000000;
+}
+
+# ================================================================
+# What the client says
+# ================================================================
+
+var _rd_at = 0;        # the reader of one message
+var _rd_end = 0;
+var _rd_bad = 0;
+
+fn rd_be(n): i64 {
+    if (_rd_end - _rd_at < n) {
+        _rd_bad = 1;
+        return 0;
+    }
+    var v = 0;
+    var k = 0;
+    while (k < n) {
+        v = (v << 8) | load8(_rd_at + k);
+        k = k + 1;
+    }
+    _rd_at = _rd_at + n;
+    return v;
+}
+
+fn rd_kind(kind): i64 {
+    if (rd_be(1) != kind) { _rd_bad = 1; }
+    return 0;
+}
+
+fn rd_u32(): i64 {
+    rd_kind('L');
+    return rd_be(4);
+}
+
+fn rd_bool(): i64 {
+    var c = rd_be(1);
+    if (c != '0' && c != '1') { _rd_bad = 1; }
+    return c - '0';
+}
+
+# A text (its address) or none (0).
+fn rd_text(): i64 {
+    var c = rd_be(1);
+    if (c == 'N') { return 0; }
+    if (c != 't') { _rd_bad = 1; }
+    var at = _rd_at;
+    while (_rd_at < _rd_end) {
+        if (rd_be(1) == 0) { return at; }
+    }
+    _rd_bad = 1;
+    return 0;
+}
+
+# A list of properties. Answers how many there are.
+fn rd_properties(): i64 {
+    rd_kind('P');
+    var n = 0;
+    while (_rd_bad == 0) {
+        if (_rd_at < _rd_end && load8(_rd_at) == 'N') {
+            _rd_at = _rd_at + 1;
+            return n;
+        }
+        if (rd_text() == 0) { _rd_bad = 1; }
+        var len = rd_u32();
+        rd_kind('x');
+        if (rd_be(4) != len) { _rd_bad = 1; }
+        if (_rd_end - _rd_at < len) { _rd_bad = 1; }
+        _rd_at = _rd_at + len;
+        n = n + 1;
+    }
+    return 0;
+}
+
+fn ps_on_create(s: *PretendServer, tag): i64 {
+    rd_kind('a');
+    s.wire_fmt = rd_be(1);
+    s.channels = rd_be(1);
+    s.rate = rd_be(4);
+    var width = 0;
+    if (s.wire_fmt == 3) { width = 2; }
+    if (s.wire_fmt == 5) { width = 4; }
+    s.bpf = width * s.channels;
+    rd_kind('m');
+    if (rd_be(1) != s.channels) { _rd_bad = 1; }
+    rd_be(s.channels);
+    if (rd_u32() != 0xFFFFFFFF) { _rd_bad = 1; }    # an output by number
+    rd_text();
+    rd_u32();
+    rd_bool();
+    s.tlen = rd_u32();
+    s.prebuf = rd_u32();
+    s.minreq = rd_u32();
+    rd_u32();
+    rd_kind('v');
+    if (rd_be(1) != s.channels) { _rd_bad = 1; }
+    rd_be(4);
+    if (s.channels == 2) { rd_be(4); }
+    var i = 0;
+    while (i < 9) {
+        rd_bool();
+        i = i + 1;
+    }
+    rd_properties();
+    i = 0;
+    while (i < 7) {
+        rd_bool();
+        i = i + 1;
+    }
+    rd_kind('B');
+    var formats = rd_be(1);                         # libpulse lists one
+    while (formats > 0) {
+        rd_kind('f');
+        rd_kind('B');
+        rd_be(1);
+        rd_properties();
+        formats = formats - 1;
+    }
+    if (_rd_bad == 1 || s.bpf == 0) { return 0 - 1; }
+    if (s.tlen == 0xFFFFFFFF) { s.tlen = s.rate * 2 * s.bpf; }
+    if (s.minreq == 0xFFFFFFFF) {
+        s.minreq = s.rate / 50 * s.bpf;
+        var quarter = s.tlen / 4 / s.bpf * s.bpf;
+        if (s.minreq > quarter) { s.minreq = quarter; }
+        if (s.minreq == 0) { s.minreq = s.bpf; }
+    }
+    if (s.prebuf == 0xFFFFFFFF) { s.prebuf = s.tlen + s.bpf - s.minreq; }
+    s.stream = 1;
+    s.req = s.tlen;
+    if (s.missing_lie != 0) { s.req = s.missing_lie; }
+    ps_reply(s, tag);
+    pk_u32(s, 7);
+    pk_u32(s, 42);
+    pk_u32(s, s.req);
+    ps_buffer_values(s);
+    pk_byte(s, 'a');
+    pk_byte(s, s.wire_fmt + s.fmt_lie);
+    pk_byte(s, s.channels + s.chan_lie);
+    pk_be(s, s.rate + s.rate_lie, 4);
+    pk_byte(s, 'm');
+    pk_byte(s, s.channels + s.chan_lie + s.map_lie);
+    i = 0;
+    while (i < s.channels + s.chan_lie + s.map_lie) {
+        pk_byte(s, i + 1);
+        i = i + 1;
+    }
+    pk_u32(s, 0);
+    if (s.no_name == 1) { pk_text(s, 0); } else { pk_text(s, "pretend output"); }
+    pk_bool(s, 0);
+    pk_64(s, 'U', s.card_us);
+    pk_byte(s, 'f');
+    pk_byte(s, 'B');
+    pk_byte(s, 1);
+    pk_byte(s, 'P');
+    pk_byte(s, 'N');
+    return pk_end(s);
+}
+
+fn ps_on_latency(s: *PretendServer, tag, now): i64 {
+    rd_u32();
+    rd_kind('T');
+    var t = rd_be(8);
+    if (_rd_bad == 1) { return 0 - 1; }
+    ps_card(s, now);
+    ps_reply(s, tag);
+    pk_64(s, 'U', s.card_us);
+    pk_64(s, 'U', 0);
+    pk_bool(s, s.run);
+    pk_64(s, 'T', t);
+    pk_64(s, 'T', 0);
+    pk_64(s, 'r', s.w);
+    pk_64(s, 'r', s.r);
+    pk_64(s, 'R', 0);
+    pk_64(s, 'R', 0);
+    return pk_end(s);
+}
+
+# One of the three first questions, with what was set for it. 1: done.
+fn ps_misbehave(s: *PretendServer, question, tag): i64 {
+    if (s.part == PS_GOOD || s.at != question) { return 0; }
+    if (s.part == PS_EVENT_FIRST) {
+        ps_say_started(s);
+        ps_say_request(s, 1000);
+        pk_open(s);                     # the end of another stream
+        pk_u32(s, 64);
+        pk_u32(s, 0xFFFFFFFF);
+        pk_u32(s, 0);
+        pk_end(s);
+        ps_error(s, 77, 1);
+        ps_reply(s, 78);
+        pk_end(s);
+        return 0;
+    }
+    if (s.part == PS_ERROR || s.part == PS_ERROR_CLOSE) { ps_error(s, tag, s.code); }
+    if (s.part == PS_WRONG_TAG) {
+        ps_reply(s, tag + 9);
+        pk_u32(s, 35);
+        pk_end(s);
+    }
+    if (s.part == PS_SHORT_REPLY) {
+        ps_reply(s, tag);
+        pk_end(s);
+    }
+    if (s.part == PS_CLOSE || s.part == PS_ERROR_CLOSE) {
+        ps_flush(s);
+        ps_close(s);
+    }
+    return 1;
+}
+
+fn ps_on_message(s: *PretendServer, at, len, now): i64 {
+    s.asked = s.asked + 1;
+    memcpy(s.last, at, len);
+    s.lastlen = len;
+    _rd_at = at;
+    _rd_end = at + len;
+    _rd_bad = 0;
+    var cmd = rd_u32();
+    var tag = rd_u32();
+    if (cmd == 8) {
+        s.eff = rd_u32() & 0xFFFF;
+        rd_kind('x');
+        if (rd_be(4) != 256) { _rd_bad = 1; }
+        _rd_at = _rd_at + 256;
+        if (_rd_at > _rd_end) { _rd_bad = 1; }
+        if (s.eff > (s.version & 0xFFFF)) { s.eff = s.version & 0xFFFF; }
+        if (_rd_bad == 0 && ps_misbehave(s, 1, tag) == 0) {
+            ps_reply(s, tag);
+            pk_u32(s, s.version);
+            pk_end(s);
+        }
+    }
+    if (cmd == 9) {
+        if (rd_properties() == 0) { _rd_bad = 1; }
+        if (_rd_bad == 0 && ps_misbehave(s, 2, tag) == 0) {
+            ps_reply(s, tag);
+            pk_u32(s, 33);
+            pk_end(s);
+        }
+    }
+    if (cmd == 3) {
+        if (ps_misbehave(s, 3, tag) == 1) { return 0; }
+        ps_on_create(s, tag);
+    }
+    if (cmd == 14) { ps_on_latency(s, tag, now); }
+    if (cmd == 12) {
+        rd_u32();
+        s.drain = tag;
+    }
+    # What libpulse says besides: cork, flush, trigger, delete.
+    if (cmd == 41 || cmd == 42 || cmd == 43 || cmd == 4) {
+        ps_reply(s, tag);
+        pk_end(s);
+        return 0;
+    }
+    if (_rd_bad == 1 || _rd_at != _rd_end) {
+        s.bad = s.bad + 1;
+        return ps_error(s, tag, 7);
+    }
+    return 0;
+}
+
+fn ps_on_sound(s: *PretendServer, at, len): i64 {
+    if (s.stream == 0) {
+        s.other = s.other + 1;
+        return 0;
+    }
+    if (len % s.bpf != 0) { s.bad = s.bad + 1; }
+    var i = 0;
+    while (i < len) {
+        if (load8(at + i) != ps_pattern(s.w + i)) { s.wrong_bytes = s.wrong_bytes + 1; }
+        i = i + 1;
+    }
+    s.w = s.w + len;
+    s.req = s.req - len;
+    if (s.req < 0) { s.unasked = s.unasked - s.req; }
+    s.blocks = s.blocks + 1;
+    if (len > s.biggest) { s.biggest = len; }
+    return 0;
+}
+
+# ================================================================
+# One step
+# ================================================================
+
+fn ps_flush(s: *PretendServer): i64 {
+    var n = s.outlen - s.outpos;
+    if (s.drip > 0 && n > s.drip) { n = s.drip; }
+    if (s.cut > 0 && s.sent + n > s.cut) { n = s.cut - s.sent; }
+    if (n > 0 && s.fd >= 0) {
+        var k = sys_sendto(s.fd, s.out + s.outpos, n, 0x4040, 0, 0);
+        if (k > 0) {
+            s.outpos = s.outpos + k;
+            s.sent = s.sent + k;
+        }
+    }
+    if (s.cut > 0 && s.sent >= s.cut) { ps_close(s); }
+    return 0;
+}
+
+# 1 while the client is there, 0 when it went.
+fn ps_step(h, now): i64 {
+    var s: *PretendServer = ps_of(h);
+    if (s.frozen == 1) { return 1; }
+    if (s.fd < 0) { return 0; }
+    var there = 1;
+    var want = PS_IN_CAP - s.inlen;
+    if (s.sip > 0 && s.sip < want) { want = s.sip; }
+    var n = sys_recvfrom(s.fd, s.inb + s.inlen, want, 0x40, 0, 0);
+    if (n == 0 || n == 0 - 104) { there = 0; }
+    if (n > 0) { s.inlen = s.inlen + n; }
+    var at = 0;
+    var more = 1;
+    while (more == 1 && s.fd >= 0) {
+        more = 0;
+        _rd_at = s.inb + at;
+        _rd_end = s.inb + s.inlen;
+        if (s.inlen - at >= 20) {
+            var len = rd_be(4);
+            var chan = rd_be(4);
+            var rest = rd_be(8) | rd_be(4);
+            if (s.inlen - at - 20 >= len) {
+                if (rest != 0 || len == 0) { s.bad = s.bad + 1; }
+                if (chan == 0xFFFFFFFF) {
+                    ps_on_message(s, s.inb + at + 20, len, now);
+                } else {
+                    if (chan != 7) { s.other = s.other + 1; }
+                    ps_on_sound(s, s.inb + at + 20, len);
+                }
+                at = at + 20 + len;
+                more = 1;
+            }
+        }
+    }
+    s.inlen = s.inlen - at;
+    memmove(s.inb, s.inb + at, s.inlen);
+    ps_card(s, now);
+    ps_flush(s);
+    return there;
+}

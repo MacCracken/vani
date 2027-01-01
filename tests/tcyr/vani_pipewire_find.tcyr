@@ -1,0 +1,373 @@
+# tests/tcyr/vani_pipewire_find.tcyr — where the module vani-pipewire
+# looks for the sound server, and vani_pipewire_open as a whole
+#
+# ⛔ The rows here do call vani_pipewire_open, so this file redefines
+# `getenv` and `_vpw_system_socket` after its includes: the environment of
+# whoever runs the tests is never read, and nothing reaches the sound
+# server of a real desktop. Every socket is one that this file made, in a
+# folder of its own under /tmp, and the server behind it is
+# tests/pipewire/pretend_server.cyr.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/io.cyr"
+include "lib/freelist.cyr"
+include "lib/assert.cyr"
+include "src/pipewire_wire.cyr"
+include "src/pipewire.cyr"
+include "tests/pipewire/pretend_server.cyr"
+
+# ================================================================
+# The environment that the module sees: these three, and no other
+# ================================================================
+
+var _e_server = 0;
+var _e_runtime = 0;
+var _e_xdg = 0;
+var _e_system = 0;
+
+fn getenv(name): i64 {
+    if (streq(name, "PULSE_SERVER") == 1) { return _e_server; }
+    if (streq(name, "PULSE_RUNTIME_PATH") == 1) { return _e_runtime; }
+    if (streq(name, "XDG_RUNTIME_DIR") == 1) { return _e_xdg; }
+    panic("the module asked for another variable");
+    return 0;
+}
+
+fn _vpw_system_socket(): cstring {
+    return _e_system;
+}
+
+fn e_set(server, runtime, xdg) {
+    _e_server = server;
+    _e_runtime = runtime;
+    _e_xdg = xdg;
+}
+
+const T_MS = 1000000;
+
+var _t_now = 5000000000000;
+var _t_listener = 0 - 1;      # who listens while the module sleeps
+var _t_srv = 0;
+var _t_naps = 0;
+var _t_make_room = 0;         # at this nap somebody takes one out of the queue
+
+fn _vpw_now(): i64 {
+    return _t_now;
+}
+
+fn _vpw_nap(ms): i64 {
+    _t_now = _t_now + ms * T_MS;
+    _t_naps = _t_naps + 1;
+    if (_t_naps == _t_make_room) { sys_close(sys_accept4(_t_listener, 0, 0, 0)); }
+    return 0;
+}
+
+# One step of the server that stands behind the listener.
+fn t_step(): i64 {
+    if (_t_srv == 0) {
+        var fd = sys_accept4(_t_listener, 0, 0, 0);
+        if (fd < 0) { return 0; }
+        _t_srv = ps_new(fd, 35);
+    }
+    return ps_step(_t_srv, _t_now);
+}
+
+fn _vpw_sleep(fd, want_write, ms): i64 {
+    while (ms >= 0) {
+        t_step();
+        if (fd_wait_ready(fd, want_write, 0) != 0) { return 1; }
+        _t_now = _t_now + T_MS;
+        ms = ms - 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# Folders and sockets
+# ================================================================
+
+var _t_dir = 0;               # the folder of this run
+
+fn t_join(a, b): i64 {
+    var n = strlen(a);
+    var m = strlen(b);
+    var p = alloc(n + m + 1);
+    memcpy(p, a, n);
+    memcpy(p + n, b, m + 1);
+    return p;
+}
+
+fn t_path(name): i64 {
+    return t_join(_t_dir, name);
+}
+
+# A socket that listens at path, or a negative number.
+fn t_listen(path, backlog): i64 {
+    var sa[128];
+    memset(&sa, 0, 128);
+    store16(&sa, 1);
+    memcpy(&sa + 2, path, strlen(path));
+    var fd = sys_socket(1, 0x80801, 0);
+    var e = sys_bind(fd, &sa, 2 + strlen(path) + 1);
+    if (e < 0) {
+        sys_close(fd);
+        return e;
+    }
+    sys_listen(fd, backlog);
+    return fd;
+}
+
+# Look for the server. What was found is closed again and answers 1;
+# an error answers itself. The one who listens must have seen it.
+fn t_find(listener): i64 {
+    var fd = _vpw_find(_t_now);
+    if (fd < 0) { return fd; }
+    sys_close(fd);
+    var far = sys_accept4(listener, 0, 0, 0);
+    if (far < 0) { return 0 - 1000; }        # it was another one
+    sys_close(far);
+    return 1;
+}
+
+fn test_order() {
+    test_group("the order of the places");
+    var xdg = t_path("/xdg");
+    var rt = t_path("/rt");
+    sys_mkdir(xdg, 448);
+    sys_mkdir(rt, 448);
+    e_set(0, 0, 0);
+    _e_system = t_path("/system");
+    assert_eq(t_find(0), VANI_PIPEWIRE_NOBODY, "nobody anywhere");
+    var system = t_listen(_e_system, 8);
+    assert_eq(t_find(system), 1, "the server of the whole system");
+    e_set(0, 0, xdg);
+    assert_eq(t_find(system), 1, "a user's folder without a server: the same");
+    sys_mkdir(t_join(xdg, "/pulse"), 448);
+    assert_eq(t_find(system), 1, "with an empty folder in it too");
+    var own = t_listen(t_join(xdg, "/pulse/native"), 8);
+    assert_eq(t_find(own), 1, "XDG_RUNTIME_DIR/pulse/native comes before it");
+    var runtime = t_listen(t_join(rt, "/native"), 8);
+    e_set(0, rt, xdg);
+    assert_eq(t_find(runtime), 1, "PULSE_RUNTIME_PATH/native before that");
+    e_set(0, "", xdg);
+    assert_eq(t_find(own), 1, "an empty one is none");
+    var named = t_listen(t_path("/named"), 8);
+    var path = t_path("/named");
+    e_set(path, rt, xdg);
+    assert_eq(t_find(named), 1, "PULSE_SERVER before all");
+    e_set(t_join("unix:", path), rt, xdg);
+    assert_eq(t_find(named), 1, "with unix: in front");
+    e_set("", rt, xdg);
+    assert_eq(t_find(runtime), 1, "an empty one is none");
+    sys_close(named);
+    e_set(path, rt, xdg);
+    assert_eq(t_find(runtime), VANI_PIPEWIRE_NOBODY, "PULSE_SERVER alone: nobody there is nobody at all");
+    sys_close(system);
+    sys_close(own);
+    sys_close(runtime);
+    e_set(0, 0, xdg);
+    assert_eq(t_find(0), VANI_PIPEWIRE_NOBODY, "sockets that nobody listens at any more");
+    sys_unlink(path);
+    sys_unlink(_e_system);
+    sys_unlink(t_join(rt, "/native"));
+    sys_unlink(t_join(xdg, "/pulse/native"));
+}
+
+fn test_list() {
+    test_group("PULSE_SERVER as a list");
+    var path = t_path("/here");
+    var here = t_listen(path, 8);
+    e_set(t_join("tcp:somewhere.invalid ", path), 0, 0);
+    assert_eq(t_find(here), 1, "a host is passed over");
+    e_set(t_join("  \t{0123}unix:/nowhere somewhere.invalid tcp6:[::1]:4713\t unix:", path), 0, 0);
+    assert_eq(t_find(here), 1, "and everything else that is no path");
+    e_set(t_join(t_join("unix:", path), " tcp:somewhere.invalid "), 0, 0);
+    assert_eq(t_find(here), 1, "the first path counts");
+    e_set(t_join("/nowhere/at/all ", path), 0, 0);
+    assert_eq(t_find(here), VANI_PIPEWIRE_NOBODY, "also when nobody is there");
+    e_set("tcp:127.0.0.1:4713", 0, 0);
+    assert_eq(t_find(here), VANI_PIPEWIRE_NOBODY, "only hosts: nobody, and no sound goes over the net");
+    e_set("unix:", 0, 0);
+    assert_eq(t_find(here), VANI_PIPEWIRE_NOBODY, "unix: and nothing");
+    e_set("   ", 0, 0);
+    assert_eq(t_find(here), VANI_PIPEWIRE_NOBODY, "only spaces");
+    e_set("unix:relative/path pulse", 0, 0);
+    assert_eq(t_find(here), VANI_PIPEWIRE_NOBODY, "paths that do not begin at the root");
+    sys_close(here);
+    sys_unlink(path);
+}
+
+# A path of n bytes in the folder of this run.
+fn t_long(n): i64 {
+    var p = alloc(n + 1);
+    memset(p, 'x', n);
+    memcpy(p, _t_dir, strlen(_t_dir));
+    store8(p + strlen(_t_dir), '/');
+    store8(p + n, 0);
+    return p;
+}
+
+fn test_long_paths() {
+    test_group("a path that is too long is never cut short");
+    var sa[112];
+    var p = t_long(107);
+    var fd = t_listen(p, 8);
+    assert(fd >= 0, "a socket with a path of 107 bytes");
+    e_set(p, 0, 0);
+    assert_eq(t_find(fd), 1, "is found");
+    e_set(t_join(p, "x"), 0, 0);
+    assert_eq(t_find(fd), VANI_PIPEWIRE_NOBODY, "108 bytes are passed over");
+    e_set(t_join(t_join(p, "x "), p), 0, 0);
+    assert_eq(t_find(fd), 1, "and the next of the list counts");
+    assert_eq(_vpw_address(&sa, p, 107, ""), 110, "the length of the longest address");
+    assert_eq(_vpw_address(&sa, p, 100, "/native"), 110, "with what is added to it");
+    assert_eq(_vpw_address(&sa, p, 101, "/native"), 0, "one byte more");
+    assert_eq(_vpw_address(&sa, p, 0, "/native"), 0, "no folder at all");
+    sys_close(fd);
+    sys_unlink(p);
+    _e_system = t_path("/system");
+    e_set(0, 0, t_long(300));
+    assert_eq(t_find(0), VANI_PIPEWIRE_NOBODY, "XDG_RUNTIME_DIR with 300 bytes");
+}
+
+fn test_whose_folder() {
+    test_group("whose folder it is");
+    _e_system = t_path("/system");
+    if (sys_geteuid() == 0) {
+        assert_skip("a folder of somebody else, run as root");
+        return 0;
+    }
+    # / belongs to root, or to nobody in a container, and never to us
+    e_set(0, "/", 0);
+    assert_eq(t_find(0), VANI_PIPEWIRE_REFUSED, "a folder of somebody else is refused");
+    var system = t_listen(_e_system, 8);
+    assert_eq(t_find(system), 1, "unless the system has a server");
+    sys_close(system);
+    sys_unlink(_e_system);
+    # a socket that we may not write to
+    var xdg = t_path("/locked");
+    sys_mkdir(xdg, 448);
+    sys_mkdir(t_join(xdg, "/pulse"), 448);
+    var sock = t_join(xdg, "/pulse/native");
+    var fd = t_listen(sock, 8);
+    sys_chmod(sock, 0);
+    e_set(0, 0, xdg);
+    assert_eq(t_find(fd), VANI_PIPEWIRE_REFUSED, "a server that does not let us in");
+    sys_chmod(sock, 448);
+    assert_eq(t_find(fd), 1, "and lets us in again");
+    sys_chmod(t_join(xdg, "/pulse"), 0);
+    assert_eq(t_find(fd), VANI_PIPEWIRE_REFUSED, "a folder that is closed to us");
+    sys_chmod(t_join(xdg, "/pulse"), 448);
+    sys_close(fd);
+    sys_unlink(sock);
+    sys_rmdir(t_join(xdg, "/pulse"));
+    sys_rmdir(xdg);
+    return 0;
+}
+
+# The queue of a listener holds backlog + 1. Nobody takes them out.
+fn test_full_queue() {
+    test_group("a server whose queue is full");
+    var path = t_path("/full");
+    _t_listener = t_listen(path, 0);
+    e_set(path, 0, 0);
+    var first = _vpw_find(_t_now);
+    assert(first >= 0, "one fits in");
+    var t0 = _t_now;
+    _t_naps = 0;
+    assert_eq(_vpw_find(_t_now), VANI_PIPEWIRE_TIMEOUT, "the next does not, and 0 ms are over at once");
+    assert_eq(_t_naps, 0, "without a nap");
+    assert_eq(_vpw_find(_t_now + 50 * T_MS), VANI_PIPEWIRE_TIMEOUT, "nor within 50 ms");
+    assert(_t_now - t0 >= 50 * T_MS && _t_now - t0 < 70 * T_MS, "which passed");
+    _t_naps = 0;
+    _t_make_room = 3;
+    var second = _vpw_find(_t_now + 1000 * T_MS);
+    assert(second >= 0, "until somebody takes one out");
+    assert_eq(_t_naps, 3, "then at the next try");
+    _t_make_room = 0;
+    sys_close(first);
+    sys_close(second);
+    sys_close(_t_listener);
+    _t_listener = 0 - 1;
+    sys_unlink(path);
+}
+
+fn test_open() {
+    test_group("vani_pipewire_open");
+    var path = t_path("/open");
+    _t_listener = t_listen(path, 8);
+    e_set(path, 0, 0);
+    assert_eq(vani_pipewire_open(48000, 3, 2, "a", 0, 100), VANI_PIPEWIRE_INVALID, "a bad argument");
+    assert(sys_accept4(_t_listener, 0, 0, 0) < 0, "is not even told to the server");
+    var s = vani_pipewire_open(48000, 2, 2, "a trial", 0, 1000);
+    assert(s > 0, "a stream");
+    assert_eq(vani_pipewire_avail(s), 4800, "with room");
+    var srv: *PretendServer = ps_of(_t_srv);
+    var buf = alloc(19200);
+    ps_fill(buf, 0, 19200);
+    assert_eq(vani_pipewire_write(s, buf, 4800), 4800, "that takes sound");
+    t_step();
+    assert_eq(srv.w, 19200, "which arrives");
+    assert_eq(vani_pipewire_drain(s), 0, "and is heard");
+    var turns = 0;
+    while (vani_pipewire_drain(s) == 0) {
+        vani_pipewire_wait(s, 100);
+        turns = turns + 1;
+        if (turns > 9) { panic("the drain has no end"); }
+    }
+    assert_eq(srv.r, 19200, "to its end");
+    assert(turns <= 2, "and wait slept until then");
+    vani_pipewire_close(s);
+    ps_free(_t_srv);
+    _t_srv = 0;
+
+    s = vani_pipewire_open(48000, 2, 2, "a trial", 0, 0);
+    assert(s > 0, "and one without waiting");
+    assert_eq(vani_pipewire_state(s), 0, "not ready yet");
+    assert_eq(vani_pipewire_wait(s, 1000), 4800, "wait carries the opening on");
+    vani_pipewire_close(s);
+    ps_free(_t_srv);
+    _t_srv = 0;
+    sys_close(_t_listener);
+    sys_unlink(path);
+
+    # a file that is no socket
+    sys_close(sys_open(path, O_WRONLY | O_CREAT, 384));
+    assert_eq(vani_pipewire_open(48000, 2, 2, "a", 0, 1000), VANI_PIPEWIRE_NOBODY, "a file in the socket's place");
+    sys_unlink(path);
+}
+
+# How many descriptors are open.
+fn t_open_fds(): i64 {
+    var n = 0;
+    var fd = 0;
+    while (fd < 256) {
+        if (sys_fcntl(fd, 1, 0) >= 0) { n = n + 1; }      # F_GETFD
+        fd = fd + 1;
+    }
+    return n;
+}
+
+fn main(): i64 {
+    alloc_init();
+    _t_dir = test_scratch("/tmp/vani_pipewire_find");
+    assert_eq(sys_mkdir(_t_dir, 448), 0, "a folder of our own");
+    var fds = t_open_fds();
+    test_order();
+    test_list();
+    test_long_paths();
+    test_whose_folder();
+    test_full_queue();
+    test_open();
+    test_group("nothing is left behind");
+    assert_eq(t_open_fds(), fds, "no descriptor");
+    sys_rmdir(t_path("/xdg/pulse"));
+    sys_rmdir(t_path("/xdg"));
+    sys_rmdir(t_path("/rt"));
+    assert_eq(sys_rmdir(_t_dir), 0, "and no file");
+    return assert_summary();
+}
+
+var r = main();
+sys_exit(r);

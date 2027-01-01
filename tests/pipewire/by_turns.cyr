@@ -1,0 +1,131 @@
+# tests/pipewire/by_turns.cyr — the module vani-pipewire and the pretend
+# server in one thread
+#
+# Nothing in the module waits, so one thread plays both sides by turns.
+# This file redefines the module's clock and its sleep: include it AFTER
+# src/pipewire.cyr and tests/pipewire/pretend_server.cyr. The last
+# definition of a function wins, program-wide, and the compiler says so.
+# The limits of five seconds are exact that way, and cost nothing. It
+# redefines fl_alloc and fl_free too: they count what is alive, name a
+# second free, and can refuse.
+
+# ================================================================
+# A heap that counts
+# ================================================================
+
+var _h_live = 0;           # blocks that were not given back
+var _h_twice = 0;          # frees of a block that was free
+var _h_refuse = 0;         # refuse the n-th allocation from now, 0: none
+var _h_free: i64[64];      # freed blocks, one list for a size
+var _h_size: i64[64];
+
+fn fl_alloc(size): i64 {
+    if (_h_refuse > 0) {
+        _h_refuse = _h_refuse - 1;
+        if (_h_refuse == 0) { return 0; }
+    }
+    var i = 0;
+    while (i < 64 && _h_size[i] != size && _h_size[i] != 0) { i = i + 1; }
+    if (i == 64) { return 0; }
+    _h_size[i] = size;
+    var b = _h_free[i];
+    if (b != 0) {
+        _h_free[i] = load64(b);
+    } else {
+        b = alloc(size + 24);
+        if (b == 0) { return 0; }
+    }
+    store64(b + 8, i);
+    store64(b + 16, 1);
+    memset(b + 24, 0xA5, size);
+    _h_live = _h_live + 1;
+    return b + 24;
+}
+
+fn fl_free(p): i64 {
+    var b = p - 24;
+    if (load64(b + 16) != 1) {
+        _h_twice = _h_twice + 1;
+        return 0;
+    }
+    var i = load64(b + 8);
+    memset(p, 0xDD, _h_size[i]);
+    store64(b + 16, 0);
+    store64(b, _h_free[i]);
+    _h_free[i] = b;
+    _h_live = _h_live - 1;
+    return 0;
+}
+
+# ================================================================
+# Time, and both sides by turns
+# ================================================================
+
+const T_MS = 1000000;
+
+var _t_now = 5000000000000;
+var _t_srv = 0;            # the servers that take a step while the module sleeps
+var _t_srv2 = 0;
+var _t_sleeps = 0;
+
+fn _vpw_now(): i64 {
+    return _t_now;
+}
+
+fn t_step(): i64 {
+    if (_t_srv != 0) { ps_step(_t_srv, _t_now); }
+    if (_t_srv2 != 0) { ps_step(_t_srv2, _t_now); }
+    return 0;
+}
+
+fn _vpw_sleep(fd, want_write, ms): i64 {
+    _t_sleeps = _t_sleeps + 1;
+    var end = _t_now + ms * T_MS;
+    while (true) {
+        t_step();
+        if (fd_wait_ready(fd, want_write, 0) != 0) { return 1; }
+        if (_t_now >= end) { return 0; }
+        _t_now = _t_now + T_MS;
+    }
+    return 0;
+}
+
+fn t_run(ms): i64 {
+    while (ms > 0) {
+        _t_now = _t_now + T_MS;
+        t_step();
+        ms = ms - 1;
+    }
+    return 0;
+}
+
+# One pair of sockets: the module's end is the answer, the other is in _t_far.
+var _t_far = 0;
+
+fn t_pair(): i64 {
+    var fds[8];
+    store64(&fds, 0);
+    if (sys_socketpair(1, 1, 0, &fds) != 0) { return 0 - 1; }
+    _t_far = load32(&fds + 4);
+    return load32(&fds);
+}
+
+# A new server at one end of a pair; the other end is the answer.
+fn t_server(version): i64 {
+    var fd = t_pair();
+    _t_srv = ps_new(_t_far, version);
+    return fd;
+}
+
+fn t_open_as(fd, rate, channels, fmt, frames, wait_ms): i64 {
+    var until = 0;
+    if (wait_ms > 0) { until = _t_now + wait_ms * T_MS; }
+    return _vpw_open_fd(fd, rate, channels, fmt, "a trial", frames, until);
+}
+
+fn t_end(s): i64 {
+    vani_pipewire_close(s);
+    if (_t_srv != 0) { ps_free(_t_srv); }
+    _t_srv = 0;
+    return 0;
+}

@@ -1,0 +1,200 @@
+# fuzz/pipewire_talk.fcyr — whole conversations of the module
+# vani-pipewire with a server that lies, stutters and breaks off
+#
+# The pretend server of the tests is a good one; here its bytes are
+# changed on their way, at every stage of a stream, and the program calls
+# whatever it likes in any order. What has to hold: no crash, no call that
+# hangs, no block freed twice or forgotten, every answer in its limits,
+# the first error stays, and what we send is well formed whatever we hear.
+#
+# No device, no sound, no server of the desktop. The numbers come from a
+# seed, so a failure comes again.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/io.cyr"
+include "lib/freelist.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "src/pipewire_wire.cyr"
+include "src/pipewire.cyr"
+include "tests/pipewire/pretend_server.cyr"
+include "tests/pipewire/by_turns.cyr"
+
+const TALKS = 12000;
+
+var seed = 20270101;
+var talk = 0;
+
+fn rnd(n): i64 {
+    seed = (seed * 6364136223846793005 + 1442695040888963407);
+    return ((seed >> 33) & 0x7FFFFFFF) % n;
+}
+
+fn must(cond, what) {
+    if (cond) { return; }
+    sys_write(2, "FAIL: ", 6);
+    sys_write(2, what, strlen(what));
+    sys_write(2, "\ntalk ", 6);
+    efmt_int(talk);
+    sys_write(2, "\n", 1);
+    sys_exit(1);
+}
+
+fn in_range(v, low, high): bool {
+    return v >= low && v <= high;
+}
+
+fn is_error(e): bool {
+    return e == VANI_PIPEWIRE_NO_OUTPUT || e == VANI_PIPEWIRE_REFUSED || e == VANI_PIPEWIRE_GONE
+    || e == VANI_PIPEWIRE_PROTOCOL || e == VANI_PIPEWIRE_TIMEOUT;
+}
+
+# Change what the server has to say and has not sent.
+fn spoil(srv: *PretendServer): i64 {
+    var from = srv.outpos;
+    var n = srv.outlen - from;
+    if (n <= 0) { return 0; }
+    var how = rnd(6);
+    if (how == 0) { srv.outlen = from + rnd(n); }               # the end is missing
+    if (how == 1 && srv.outlen + n < PS_OUT_CAP / 2) {          # a piece twice
+        memcpy(srv.out + srv.outlen, srv.out + from, n);
+        srv.outlen = srv.outlen + n;
+    }
+    if (how >= 2) {                                             # some bytes differ
+        var k = 1 + rnd(3);
+        while (k > 0) {
+            store8(srv.out + from + rnd(n), rnd(256));
+            k = k - 1;
+        }
+    }
+    if (how == 5) { srv.outpos = from + rnd(n); }               # the beginning too
+    return 1;
+}
+
+fn noise(srv: *PretendServer): i64 {
+    var k = rnd(3);
+    if (k == 0) { return ps_say_request(srv, rnd(0x7FFFFFFF) * 2); }
+    if (k == 1) { return ps_say_suspended(srv, rnd(2)); }
+    ps_event(srv, rnd(110));
+    var i = rnd(30);
+    while (i > 0) {
+        pk_byte(srv, rnd(256));
+        i = i - 1;
+    }
+    return pk_end(srv);
+}
+
+fn one_talk(buf): i64 {
+    var fd = t_server(23 + rnd(13));
+    var srv: *PretendServer = ps_of(_t_srv);
+    srv.cycle = rnd(3) * 10666666;
+    srv.card_us = rnd(50000);
+    srv.drip = rnd(3) * rnd(40);
+    if (rnd(8) == 0) { srv.cut = 1 + rnd(900); }
+    if (rnd(4) == 0) {
+        srv.part = rnd(8);
+        srv.at = 1 + rnd(3);
+        srv.code = rnd(10);
+    }
+    var bad = rnd(40);                     # how often the bytes are changed: never to very often
+    var channels = 1 + rnd(2);
+    var fmt = 2 + rnd(2) * 12;
+    var until = 0;
+    if (rnd(2) == 0) { until = _t_now + rnd(3000) * T_MS; }
+    var s = _vpw_open_fd(fd, 8000 + rnd(184001), channels, fmt, "fuzz", 200 + rnd(8000), until);
+    if (s < 0) {
+        must(is_error(s), "a known reason why it did not open");
+        ps_free(_t_srv);
+        _t_srv = 0;
+        return 0;
+    }
+    var p: *_VpwStream = _vpw_of(s);
+    var bpf = p.bpf;
+    var first = 0;
+    var steps = 20 + rnd(60);
+    while (steps > 0) {
+        steps = steps - 1;
+        if (rnd(40) < bad) { spoil(srv); }
+        if (rnd(60) < bad) { noise(srv); }
+        t_run(rnd(12));
+        if (rnd(200) == 0) { _t_now = _t_now + rnd(8000) * T_MS; }
+        var t0 = _t_now;
+        var e = 0;
+        var what = rnd(9);
+        if (what <= 2) {
+            var k = rnd(6000);
+            e = vani_pipewire_write(s, buf, k);
+            must(e <= k, "no more taken than given");
+        }
+        if (what == 3) { e = vani_pipewire_avail(s); }
+        if (what == 4) { e = vani_pipewire_delay(s); }
+        if (what == 5) {
+            e = vani_pipewire_drain(s);
+            must(e <= 1, "heard or not");
+        }
+        if (what == 6) {
+            var w = rnd(40);
+            e = vani_pipewire_wait(s, w);
+            must(_t_now - t0 <= w * T_MS, "no longer than it was told");
+        }
+        if (what == 7) {
+            e = vani_pipewire_state(s);
+            must(e == 0 || in_range(e, 2, 5) || e == 7 || e == 8, "a state that exists");
+            e = vani_pipewire_error(s);
+        }
+        if (what == 8) {
+            e = vani_pipewire_xrun_count(s);
+            must(e >= 0 && e < 100000, "a count");
+            e = vani_pipewire_buffer_frames(s);
+            must(in_range(e, 0, 4194304 / bpf), "a buffer of 4 MiB at most");
+            e = 0;
+        }
+        if (what != 6) { must(_t_now == t0, "nothing but wait takes time"); }
+        must(e >= 0 || is_error(e), "an answer or a known error");
+        must(e <= 4194304 / bpf * 2 + 192000 * 10, "and within every limit");
+        if (e < 0) {
+            if (first == 0) { first = e; }
+            must(e == first, "the first error stays");
+            must(vani_pipewire_error(s) == first, "and can be asked for");
+        } else {
+            if (what < 7) { must(first == 0, "a dead stream does not come back"); }
+        }
+        must(in_range(p.room, 0, 4194304), "room");
+        must(in_range(p.inlen, 0, _VPW_HEAD + _VPW_IN_MAX - 1), "there is always place to read into");
+        must(in_range(p.outlen, 0, _VPW_OUT_MAX), "and to write to");
+    }
+    must(srv.bad == 0, "whatever we heard, we said nothing malformed");
+    vani_pipewire_close(s);
+    must(vani_pipewire_avail(s) == VANI_PIPEWIRE_INVALID, "closed");
+    ps_free(_t_srv);
+    _t_srv = 0;
+    if (first != 0) { return 1; }
+    return 2;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var buf = alloc(65536);
+    ps_fill(buf, 0, 65536);
+    var ends: i64[3];
+    ends[0] = 0;
+    ends[1] = 0;
+    ends[2] = 0;
+    var opened = 0;
+    while (talk < TALKS) {
+        var how = one_talk(buf);
+        ends[how] = ends[how] + 1;
+        if (how > 0) { opened = opened + 1; }
+        talk = talk + 1;
+    }
+    must(_h_twice == 0, "no block was freed twice");
+    must(_h_live == opened, "only the closed handles are left");
+    must(ends[0] > TALKS / 50, "some did not open");
+    must(ends[1] > TALKS / 10, "some broke");
+    must(ends[2] > TALKS / 10, "and some lived to their end");
+    return 0;
+}
+
+var r = main();
+sys_exit(r);
