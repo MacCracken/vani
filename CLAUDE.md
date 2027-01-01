@@ -10,11 +10,12 @@
 goddess of knowledge, music, and art) — Audio device I/O for the
 Cyrius ecosystem. The voice of the system.
 
-- **Type**: Cyrius shared library — two distribution profiles:
-  full (`dist/vani.cyr`, the complete `vani_*` surface) and core
+- **Type**: Cyrius shared library — three distribution profiles:
+  full (`dist/vani.cyr`, the complete `vani_*` surface), core
   (`dist/vani-core.cyr`, the raw `audio_*` PCM shim — playback and
   capture — a single
-  module from `src/alsa.cyr`). Sizes and symbol counts are volatile
+  module from `src/alsa.cyr`) and pipewire (`dist/vani-pipewire.cyr`,
+  the module for the desktop's sound server). Sizes and symbol counts are volatile
   — they live in [`docs/development/state.md`](docs/development/state.md),
   not here. (They were inlined as "76 KB / 106" and "29 KB / 22"
   from 0.9.1 through 1.1.4 and had been wrong since 1.1.0 — exactly
@@ -180,15 +181,22 @@ vani/
 │   ├── device.cyr            — VaniDevice handle + vani_open_yukti adapter
 │   ├── playback.cyr          — vani_play + ring drain, XRUN recovery
 │   ├── capture.cyr           — vani_record + ring fill, XRUN recovery
-│   └── mixer.cyr             — /dev/snd/controlC{N} — volume/mute scaffold
+│   ├── mixer.cyr             — /dev/snd/controlC{N} — volume/mute scaffold
+│   ├── pipewire.cyr          — the module vani-pipewire: playing through the desktop's sound server
+│   └── pipewire_wire.cyr     — its half for the bytes of PulseAudio's protocol
 ├── tests/
 │   ├── tcyr/vani.tcyr        — CPU-only suite
 │   ├── tcyr/vani_fake_kernel.tcyr — vani against a scripted kernel
 │   │                            (redefines _audio_ioctl; its own CI step)
 │   ├── tcyr/vani_raw_include.tcyr — dist/vani.cyr compiles alone
+│   ├── tcyr/vani_pipewire.tcyr — the module over a given socket
+│   ├── tcyr/vani_pipewire_find.tcyr — the module finds its server
+│   ├── pipewire/             — the pretend server and the judge
+│   │                            (run by scripts/pipewire-judges.sh)
 │   ├── agnos/                — the agnos arms over a snd-band model
 │   │                            (run by scripts/agnos-model-test.sh)
 │   └── bcyr/vani.bcyr        — CPU benches
+├── fuzz/                     — what a sound server may send: pipewire_packet.fcyr, pipewire_talk.fcyr
 ├── programs/
 │   ├── smoke.cyr             — link-check for the full include chain
 │   ├── probe.cyr             — open / configure / prepare / state / close (silent)
@@ -199,6 +207,8 @@ vani/
 │   ├── latency_test.cyr      — low-latency + casual presets back-to-back
 │   ├── devices.cyr           — yukti enumerator + open round-trip
 │   ├── busy_open.cyr         — busy PCM fails the open at once; free one still blocks (silent)
+│   ├── pipewire_probe.cyr    — what the desktop's sound server says (silent — user-run)
+│   ├── pipewire_tone.cyr     — a tone beside what else plays (audible — user-run)
 │   └── vanitone.cyr          — AGNOS Gate-4 bring-up tone (0.9.7), QEMU-validated
 ├── bench-history.csv         — bench baseline (timestamp,commit,branch,name,ns)
 ├── docs/
@@ -210,6 +220,8 @@ vani/
 │       ├── state.md          — live state snapshot (release-bumped)
 │       └── cyrius-stdlib-fold-in.md
 ├── scripts/
+│   ├── bundle-split.sh       — vani-pipewire and the two other bundles hold nothing of each other
+│   ├── pipewire-judges.sh    — the module against pacat and real sound servers, with no device
 │   └── version-bump.sh       — VERSION → CHANGELOG header sync
 ├── .github/workflows/
 │   ├── ci.yml                — lint / fmt / vet / distlib drift / test / bench
@@ -221,8 +233,9 @@ vani/
 ## Key Principles
 
 - **Direct ALSA ioctls only** — no PulseAudio, no PipeWire, no
-  middleware. The stack is consumer → vani → kernel. Anything else
-  is a bug.
+  middleware. The stack is consumer → vani → kernel. The one exception
+  is the module `vani-pipewire`, which speaks to the desktop's sound
+  server over its socket; no other file may name it (ADR 0006).
 - **PCM only** — raw samples in, raw samples out. Codec work is
   shravan's job.
 - **Yukti owns discovery; vani opens the device** — vani never
@@ -251,7 +264,10 @@ vani/
 - **NEVER use `gh` CLI** — use `curl` to the GitHub API only
 - Do not implement device scanning — yukti owns that
 - Do not implement codecs — shravan will own that
-- Do not depend on PulseAudio or PipeWire
+- Do not depend on PulseAudio or PipeWire — no library of theirs, in
+  any bundle. Only `vani-pipewire` speaks their protocol.
+- No test may call `vani_pipewire_open` with the environment it was
+  started in — it would reach the user's own sound server.
 - Do not use floating point for sample processing — integer PCM
 - Do not add Cyrius stdlib includes in individual `src/*.cyr` files
   — `src/lib.cyr` owns the whole include chain
@@ -423,7 +439,7 @@ last patch of the current minor (e.g. `0.3.5` before `0.4.0`).
 - **Tag filter**: release workflow triggers on `v[0-9]+.[0-9]+.[0-9]+` and bare `[0-9]+.[0-9]+.[0-9]+` — semver-only, optional `v` prefix.
 - **Version-verify gate**: release asserts `VERSION == git tag` before building. Mismatch fails the run.
 - **Lint step**: CI runs `cyrius lint` per source file. Any warning fails the build.
-- **Distlib drift gate**: CI regenerates both `dist/vani.cyr` and `dist/vani-core.cyr` and rejects any diff against the committed bundles.
+- **Distlib drift gate**: CI regenerates all three bundles (`cyrius distlib --all`) and rejects any diff against the committed ones.
 - **Workflow layout**:
   - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — build, lint, fmt, vet, distlib drift, test, bench, security pattern scan, docs check; reusable via `workflow_call`
   - [`.github/workflows/release.yml`](.github/workflows/release.yml) — version gate → CI gate → DCE build → artifacts (source tarball, bundled `vani-X.Y.Z.cyr`, smoke ELF, SHA256SUMS)

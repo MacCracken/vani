@@ -216,11 +216,6 @@ And in the 1.3.1 sweep (the arguments are in the
 - `CLAUDE.md` calls this file "completed, backlog, future, v1.0 criteria". It
   holds open work, what was turned down, and the two recurring checklists
   below.
-- `CLAUDE.md` forbids PulseAudio and PipeWire under *Key Principles* and under
-  *Rules*, without the exception that [ADR
-  0006](../adr/0006-a-module-for-the-sound-server.md) makes; it speaks of two
-  profiles and two bundles, which are three; and its trees lack the module's
-  files, `tests/pipewire/`, `fuzz/` and the new scripts.
 
 ## P(-1) — Scaffold hardening (recurring)
 
