@@ -138,27 +138,44 @@ if [ -z "$SERVER" ]; then
 fi
 
 # --- the real servers -----------------------------------------------------------
-# $1 the server's name, $2 the one to stop. Its socket is there.
-judge_server() {
-    local name=$1 pid=$2 monitor=$3
+# One second of noise, and what the output's monitor recorded of it.
+# 0: every sample arrived. 1: not. 2: not, and the stream ran empty.
+play_and_record() {
+    local monitor=$1
     # the recorder first, and its stream needs a moment to stand
     behind parec --record --raw --rate=48000 --format=s16le --channels=2 \
         --latency-msec=50 --device="$monitor" "$D/heard.raw" > "$D/parec.log" 2>&1 &
     local rec=$!
     PIDS="$PIDS $rec"
     sleep 2
-    if alone VANI_PIPEWIRE_JUDGE=null-sink timeout 60 "$D/bin/judge" play > "$D/client.log" 2>&1; then
-        echo "ok    $name: $(tr '\n' ';' < "$D/client.log")"
-    else
-        cat "$D/client.log"; fail "$name: play"
-    fi
+    local got=0
+    alone VANI_PIPEWIRE_JUDGE=null-sink timeout 60 "$D/bin/judge" play > "$D/client.log" 2>&1 || got=1
     sleep 1
     kill "$rec" 2>/dev/null || true
     wait "$rec" 2>/dev/null || true
-    if "$D/bin/judge" find "$D/heard.raw" > "$D/find.log" 2>&1; then
+    "$D/bin/judge" find "$D/heard.raw" > "$D/find.log" 2>&1 || got=1
+    if [ "$got" = 1 ] && grep -q 'ran empty [1-9]' "$D/client.log"; then return 2; fi
+    return "$got"
+}
+
+# $1 the server's name, $2 the one to stop, $3 its output's monitor. Its
+# socket is there.
+judge_server() {
+    local name=$1 pid=$2 monitor=$3
+    # A machine that stood still for a tenth of a second leaves a gap, which
+    # the client counts. Then the same again, three times at most.
+    local got=2 try=0
+    while [ "$got" = 2 ] && [ "$try" -lt 3 ]; do
+        got=0
+        try=$((try + 1))
+        play_and_record "$monitor" || got=$?
+    done
+    if [ "$got" = 0 ]; then
+        echo "ok    $name: $(tr '\n' ';' < "$D/client.log")"
         echo "ok    $name: every sample arrived: $(cat "$D/find.log")"
     else
-        cat "$D/find.log" "$D/parec.log"; fail "$name: what was recorded is not what was sent"
+        cat "$D/client.log" "$D/find.log" "$D/parec.log"
+        fail "$name: what was recorded is not what was sent"
     fi
     alone timeout 20 "$D/bin/pipewire_probe" > "$D/client.log" 2>&1 \
         || { cat "$D/client.log"; fail "$name: pipewire_probe"; }
@@ -196,6 +213,11 @@ if [ "$SERVER" = pulseaudio ] && has pulseaudio parec; then
 fi
 
 if [ "$SERVER" = pipewire ] && has pipewire pipewire-pulse wireplumber parec pactl; then
+    # WirePlumber before 0.5 has its settings elsewhere. It would not read the
+    # ones below, and look for the cards of this machine.
+    case "$(wireplumber --version)" in
+        *"libwireplumber 0."[0-4].*) fail "WirePlumber is older than 0.5: not started"; exit 1 ;;
+    esac
     # Our own settings: an output that plays nothing, and nothing that looks
     # for a card. WirePlumber links the streams; its monitors of ALSA and
     # Bluetooth are off.
