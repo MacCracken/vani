@@ -7,6 +7,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.7] — 2027-01-01
+
+Sound on a desktop where a sound server has the card: the module `vani-pipewire`. The pin moves to cyrius
+6.8.8. **Patch** — twelve public fns are new, in a bundle of their own, and none is removed or changed (API
+snapshot 118 → **130**). `dist/vani.cyr` and `dist/vani-core.cyr` are 1.3.6's but for their version line, so
+a program that does not include the module does what it did. Their toolchain floors stay, full ≥ 6.7.19 and
+core ≥ 6.7.3; the module's is 6.7.22.
+
+### Added
+
+- **`dist/vani-pipewire.cyr`: playing through the desktop's sound server** (requested by kiran). On most
+  desktops PipeWire has the card while anything plays. A program that opens the card then gets nothing, and
+  one that got it first silences everybody else. The module plays at the server, where the program is mixed
+  with the others and has a line of its own in the mixer. It speaks PulseAudio's native protocol over its
+  unix socket, which PipeWire's pulse server and PulseAudio both answer. No C library.
+  - `vani_pipewire_open(rate, channels, alsa_fmt, name, buffer_frames, wait_ms)`, `_write`, `_avail`,
+    `_wait`, `_delay`, `_drain`, `_state`, `_xrun_count`, `_buffer_frames`, `_error`, `_err_name` and
+    `_close`. Frames everywhere and negative errno numbers, as in the raw layer. The README has the
+    table and the lines a program needs: the server first, the card second.
+  - **One thread, and nothing waits** but `open` and `wait`, each at most as long as it is told. `write`
+    takes what there is room for and comes back.
+  - **`vani_pipewire_delay`** says in how many frames the next one written is heard. What was written, less
+    this, is the clock of a film.
+  - **When the server goes,** or the user ends the stream in the mixer, every call says so. A server that
+    stands still ends the stream after five seconds.
+  - 8,000 to 192,000 frames a second, one or two channels, `S16_LE` or `FLOAT_LE`. Linux on x86_64,
+    aarch64 and riscv64. Everywhere else the open answers -38, so the same program runs on AGNOS and
+    plays on the card.
+  - The rule "direct ALSA ioctls only" stays for vani's other code, with the module as its one exception
+    ([ADR 0006](docs/adr/0006-a-module-for-the-sound-server.md)). Neither side knows the other, and
+    `scripts/bundle-split.sh` holds that.
+  - Not in it: recording, pause and flush, choosing an output. They are in the roadmap.
+- **`programs/pipewire_probe`** (silent) says what the desktop's sound server answers.
+  **`programs/pipewire_tone`** (⚠ audible) plays a tone beside whatever else is playing.
+
+### Changed
+
+- **A program can have vani optimized** (x86_64; cyrius 6.8.8). The switch is the program's own: `cyrius build
+  --release`. Over the 16 benches (geometric mean) 1.3.7 takes 7 % fewer instructions than 1.3.6 on
+  its pin, and 49 % fewer as an optimized build. Instructions and nanoseconds of one call:
+
+  | | 1.3.6, cyrius 6.8.7 | 1.3.7 | 1.3.7, optimized |
+  |---|---:|---:|---:|
+  | `ring_write_64b` | 254 · 8.5 | 224 · 8.4 | 116 · 6.2 |
+  | `ring_peek_1920b` | 3,831 · 117 | 3,337 · 104 | 1,309 · 69 |
+  | `hwp_init_any` | 1,964 · 68 | 1,539 · 47 | 693 · 44 |
+  | `negotiate_format_pick_walk` | 389 · 17 | 389 · 17 | 286 · 18 |
+  | `ring_200ms_playback` | 72,134 · 1,980 | 62,520 · 2,111 | 24,076 · 1,225 |
+
+  The three builds ran in turns, pinned to one fast core of a machine that did other work too, so a small
+  difference in time says nothing. The instructions came out the same in a second run.
+- **Toolchain pin `6.8.7` → `6.8.8`.** No source change was needed for the move. `lib/` re-vendored and
+  `cyrius.lock` regenerated from an empty `lib/`: 50 leaves as before, 7 hashes move, `cyrius deps --verify`
+  50 / 0. sakshi 2.7.4, yukti 2.5.4 and patra 1.17.9 are the ones that 6.8.7 had.
+- **`cyrius distlib --all`** writes the three bundles. The release has `vani-X.Y.Z-pipewire.cyr` beside the
+  other two.
+
+### Tests
+
+- **The module against a pretend sound server** (`tests/pipewire/`), 399 rows, and 59 on where the server is
+  found. One thread plays both sides over a socket pair, by a clock that the test moves, so the limits of
+  five seconds are exact and cost nothing. The server shares no code with the module. 82 of 83 mutants
+  are killed; the last one changes nothing that can be seen.
+- **Two fuzzers**, vani's first: single packets that end at the end of a page, and whole conversations
+  with changed bytes.
+- **Judges that did not write the module** (`scripts/pipewire-judges.sh`): libpulse's `pacat` plays to the
+  pretend server, and the module plays to PulseAudio and to PipeWire with an output that plays nothing. Each
+  of 48,000 samples has to be in the recording of that output. This found two things that no test had:
+  PulseAudio refused 38 of 400 openings, and 7 of 400 in a second run, until the socket said who we are
+  (`SO_PASSCRED`); and PipeWire reports an underflow after a drain.
+- **CI runs every suite and both fuzzers in the optimized build too**, and wants as many rows as in the plain
+  run. A package is installed only where its program is missing.
+
+### Verified
+
+- **1,351** assertions in `vani.tcyr`, **262** in `vani_fake_kernel.tcyr`, **399** in `vani_pipewire.tcyr`
+  and **59** in `vani_pipewire_find.tcyr`, each on x86_64 as a plain and as an optimized build, under
+  qemu-aarch64 and under qemu-riscv64; **92** in the agnos model and **4** in `vani_raw_include.tcyr`, both
+  builds; **1,342** under `qemu-x86_64 -cpu qemu64`. 48 other seeds of both fuzzers, both builds.
+- Against PulseAudio 17.0 and PipeWire 1.6.12 (with WirePlumber 0.5.21), each in a sandbox without a sound
+  device: playing, drains, a move to another output, the end of the stream from outside, no output at all,
+  a server that was stopped and one that was killed.
+- `cyrius lint` 0 warnings / 0 untracked deferrals, `cyrius fmt --check` clean, `cyrius vet` clean. All 12
+  programs build without a warning on x86_64, aarch64 and riscv64; `smoke`, `vanitone` and `pipewire_tone` on
+  agnos. A program over the module's bundle also builds for Windows, both macOS targets and cx, and
+  answers -38 as a Windows program and on cx.
+- The floors were measured on both sides: core 6.7.3 and not 6.7.2, full 6.7.19 and not 6.7.18, the module
+  6.7.22 and not 6.7.21.
+- DCE smoke: x86_64 **21,000 B**, agnos **20,976 B**, aarch64 **66,056 B**, riscv64 **25,096 B**, as at 1.3.6.
+
+### Notes
+
+- **No sound device was opened, and nobody has heard the module yet.** That takes a desktop: the two commands are
+  in the roadmap under "Hardware runs". With PipeWire it needs the package `pipewire-pulse`.
+- The module has [an audit of its own](docs/audit/2027-01-01-v1.3.7-pipewire-audit.md): no finding. There was no
+  sweep of vani and no CVE sweep for the kernel, like 1.3.2 to 1.3.6: that window stays open from 2026-12-06
+  for the next minor's P(-1).
+
 ## [1.3.6] — 2026-12-30
 
 Three-byte 24-bit samples, mixer controls that share a name, and the period and buffer that a device

@@ -324,13 +324,6 @@ jobs:
           CYRIUS_RELEASE=1 ./scripts/agnos-model-test.sh
           CYRIUS_RELEASE=1 cyrius fuzz
 
-      - name: Install qemu-user
-        # A step of its own, so that a run that cannot install packages
-        # still makes the tests below with the qemu that it has.
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user
-
       - name: Test (aarch64 and riscv64, qemu-user)
         # The suite's aarch64 run — the only coverage of the aarch64
         # syscall peers the open path and the FIFO tests go through —
@@ -338,8 +331,14 @@ jobs:
         # /usr/bin/qemu-aarch64 directly, so the qemu-user package is
         # what it needs (binfmt registration alone is not), and
         # /usr/bin/qemu-riscv64 out of the same package. riscv64 since
-        # 1.3.5, the first pin whose release has cycc_riscv64.
+        # 1.3.5, the first pin whose release has cycc_riscv64. A package is
+        # installed where its program is missing (1.3.7), so a run that
+        # cannot install makes these tests with the qemu that it has.
         run: |
+          command -v qemu-aarch64 > /dev/null || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq qemu-user
+          }
           for arch in aarch64 riscv64; do
             for t in vani vani_fake_kernel vani_pipewire vani_pipewire_find; do
               cyrius test --$arch tests/tcyr/$t.tcyr
@@ -416,13 +415,15 @@ jobs:
           (cd "$d" && cyrius test tests/tcyr/vani_raw_include.tcyr)
           (cd "$d" && CYRIUS_RELEASE=1 cyrius test tests/tcyr/vani_raw_include.tcyr)
 
-      - name: Install pacat
-        run: sudo apt-get install -y -qq pulseaudio-utils
-
       - name: The real libpulse client against the pretend server
         # The pretend server and the module have one author, so somebody
         # else has to agree with the server: pacat plays a second to it.
-        run: ./scripts/pipewire-judges.sh
+        run: |
+          command -v pacat > /dev/null || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq pulseaudio-utils
+          }
+          ./scripts/pipewire-judges.sh
 
       - name: Bench
         # Bench results land on stdout; CI only verifies the suite
@@ -433,8 +434,8 @@ jobs:
   sound-servers:
     # The module against PulseAudio and PipeWire themselves, each with one
     # output that plays nothing and without a card (1.3.7). What the tests
-    # cannot show is what a real server does: this found that PulseAudio
-    # refuses one opening in ten when the socket does not say who we are.
+    # cannot show is what a real server does: this found that PulseAudio now
+    # and then refuses a program whose socket does not say who it is.
     name: Real sound servers, no device
     runs-on: ubuntu-latest
     steps:
@@ -459,20 +460,22 @@ jobs:
       - name: Resolve dependencies
         run: cyrius deps
 
-      - name: Install PulseAudio
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends pulseaudio pulseaudio-utils
-
       - name: PulseAudio
-        run: ./scripts/pipewire-judges.sh pulseaudio
-
-      - name: Install PipeWire
-        # apt takes PulseAudio away where the two exclude each other.
-        run: sudo apt-get install -y -qq --no-install-recommends pipewire pipewire-pulse wireplumber pulseaudio-utils
+        run: |
+          command -v pulseaudio > /dev/null || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends pulseaudio pulseaudio-utils
+          }
+          ./scripts/pipewire-judges.sh pulseaudio
 
       - name: PipeWire
-        run: ./scripts/pipewire-judges.sh pipewire
+        # apt takes PulseAudio away where the two exclude each other.
+        run: |
+          command -v pipewire-pulse > /dev/null && command -v wireplumber > /dev/null || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends pipewire pipewire-pulse wireplumber pulseaudio-utils
+          }
+          ./scripts/pipewire-judges.sh pipewire
 
   security:
     name: Security Scan
