@@ -1,6 +1,12 @@
-# Request: sound on a desktop where PipeWire has the card
+# Request: sound on a desktop where PipeWire has the card — resolved
 
-**Status:** open, and a decision of the maintainer's first: it touches a rule of vani's, see below.
+**Status:** **RESOLVED** in vani 1.3.7 (2027-01-01). The maintainer chose the second way, vani learns it, as a module
+with a bundle of its own: `dist/vani-pipewire.cyr`, in cyrius `lib/vani-pipewire.cyr`. The rule stays for vani's other
+code ([ADR 0006](../../../adr/0006-a-module-for-the-sound-server.md)). The four things that kiran needs: 1.
+`vani_pipewire_open(48000, 2, fmt, name, 0, 1000)` · 2. `vani_pipewire_write` and `vani_pipewire_avail`, neither of which
+waits · 3. `vani_pipewire_delay` · 4. a negative number from every call, and no wait over the one that `open` was told.
+One thing in the text below is not so on Linux: `audio_write_nb` waits there, and `audio_avail` always says 2^28. Real
+room and delay for the card are in the roadmap. CHANGELOG [1.3.7].
 **Filed:** 2027-01-01, from kiran, whose 2.1.0 plays its sound through vani. The maintainer wished for it that day, before this rule was
 looked up.
 **Severity:** Medium for programs on a desktop, none for AGNOS. Nothing is wrong in vani 1.3.6.

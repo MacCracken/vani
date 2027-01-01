@@ -12,8 +12,11 @@ cyrius build programs/smoke.cyr build/vani_smoke
 cyrius test tests/tcyr/vani.tcyr               # also with --aarch64 and --riscv64
 cyrius test tests/tcyr/vani_fake_kernel.tcyr   # also with --aarch64 and --riscv64
 ./scripts/agnos-model-test.sh
+cyrius test tests/tcyr/vani_pipewire.tcyr      # the module; also vani_pipewire_find.tcyr
+cyrius fuzz                                    # the module's two fuzzers
+./scripts/pipewire-judges.sh                   # pacat against the pretend sound server
 cyrius bench tests/bcyr/vani.bcyr
-cyrius distlib && cyrius distlib core          # both bundles, no diff left
+cyrius distlib --all                           # the three bundles, no diff left
 ```
 
 **Rules a change must meet.** `CLAUDE.md` has them all. The two that shape
@@ -25,14 +28,14 @@ checklist at the end of this file runs before every minor.
 **How a change reaches its users.** vani is part of the Cyrius standard
 library. A program that takes it from there (vansh does) gets a new vani only
 when a cyrius release bundles it, and a `[deps.vani]` tag beside the bundled
-copy is ignored. The bundled copy is 1.3.4 in cyrius 6.8.2 to 6.8.6 and 1.3.5
-in 6.8.7; vani 1.3.6 (2026-12-30) is in no cyrius release yet. Its three-byte
-samples, its mixer calls by entry and its two getters are for vansh, so ask for
-a cyrius release that bundles it.
+copy is ignored. The bundled copy is 1.3.5 in cyrius 6.8.7 and 1.3.6 in 6.8.8.
+vani 1.3.7 is to be bundled with cyrius 6.8.9, its module as
+`lib/vani-pipewire.cyr`.
 
 **Microphones and sound.** The suites use pretend kernels and open no device.
 Programs that open a capture device or play sound are run by the maintainer,
-at the machine.
+at the machine. ⛔ No test calls `vani_pipewire_open` with the environment it was
+started in: it would reach the sound server of whoever runs it.
 
 ## Start here
 
@@ -77,6 +80,15 @@ must not open a capture device, even with access.
 
 Still to run, and each adds or changes a row. Build a program first:
 `cyrius build programs/probe.cyr build/vani_probe`.
+
+- [ ] **The module `vani-pipewire` on a desktop** (1.3.7). It has played to
+  PulseAudio 17 and PipeWire 1.6 with an output that plays nothing, and never to an ear. It
+  needs a pulse server: with PipeWire that is the package `pipewire-pulse`.
+  First silent, `cyrius build programs/pipewire_probe.cyr build/vani_pipewire_probe`
+  and `./build/vani_pipewire_probe`. Then **aloud**, with a browser playing:
+  `cyrius build programs/pipewire_tone.cyr build/vani_pipewire_tone` and
+  `./build/vani_pipewire_tone 10000`. Both must be heard, the mixer must show
+  "vani tone", and the tone must go on when it is moved to another output there.
 
 - [ ] **The sizes that 1.3.6 reports**, against the kernel's own numbers:
   `./build/vani_probe 1 0` and `./build/vani_probe 1 0 c` (analog, playback and
@@ -126,6 +138,32 @@ says "not tried" for USB until somebody has.
   each preset. The useful result is "0 XRUNs at N % load for M minutes", which
   a consumer can compare against. It was left out of the 0.9.0 sweep because
   repeatable CPU load takes more setup than a release gate allows.
+
+### 4. vani-pipewire: what nobody has asked for yet
+
+- [ ] **Waits for** a program that needs one of these. Each is a message or two
+  of the same protocol, and none changes a call that is there.
+  - Recording through the server, for a microphone that PipeWire has. First of
+    the list: vansh records.
+  - Pause and flush. Today a program stops writing, and the rest is heard for at
+    most the buffer, a tenth of a second; a film that jumps hears the old place as long.
+  - Choosing an output, and the stream's own volume.
+  - More than two channels, and the other sample formats.
+  - The cookie, for a PulseAudio that runs as another user. Today it answers
+    "no access". A second AUTH after that answer, and never in the first.
+
+### 5. Real room and delay for the card, on Linux
+
+- [ ] **Wrong today.** On Linux `audio_write_nb` is `audio_write` and waits, and
+  `audio_avail` always says 268,435,456. So a program cannot ask the card what
+  it can ask the sound server: how much room there is, and when a frame is heard.
+- **Approach.** The STATUS ioctl answers both already, `avail` at offset 64 and
+  `delay` at 56, and the raw layer does not read them. Two new calls,
+  `vani_avail_frames(d)` and `vani_delay_frames(d)`. The two old ones stay as they
+  are: programs count on the wait.
+- **Waits for** a run on a card, which an agent must not open.
+- **Done when** a program shows a film's picture by the card's own clock, and the
+  two numbers agree with `/proc/asound/card*/pcm*/sub*/status`.
 
 ## Looked at and not worth it
 
@@ -178,6 +216,11 @@ And in the 1.3.1 sweep (the arguments are in the
 - `CLAUDE.md` calls this file "completed, backlog, future, v1.0 criteria". It
   holds open work, what was turned down, and the two recurring checklists
   below.
+- `CLAUDE.md` forbids PulseAudio and PipeWire under *Key Principles* and under
+  *Rules*, without the exception that [ADR
+  0006](../adr/0006-a-module-for-the-sound-server.md) makes; it speaks of two
+  profiles and two bundles, which are three; and its trees lack the module's
+  files, `tests/pipewire/`, `fuzz/` and the new scripts.
 
 ## P(-1) — Scaffold hardening (recurring)
 
@@ -188,8 +231,8 @@ filing) are non-negotiable, even on a quiet release.
 |---|------|---------|
 | 0 | Read CHANGELOG, prior audit — know what's been touched | each P(-1) |
 | 1 | Cleanliness: `cyrius build programs/smoke.cyr` (0 warnings), `cyrius lint` (0 warnings), `cyrius fmt --check` diff-clean, `cyrius vet programs/smoke.cyr` clean | each P(-1) |
-| 2 | Test sweep: `cyrius test tests/tcyr/vani.tcyr` 100 % pass | each P(-1) |
-| 3 | `cyrius distlib` + `distlib core` regenerate both bundles **and both `.deps` sidecars** diff-clean | each P(-1) |
+| 2 | Test sweep: every file of `tests/tcyr/`, the agnos model, `cyrius fuzz` and `scripts/pipewire-judges.sh` 100 % pass, plain and with `CYRIUS_RELEASE=1` | each P(-1) |
+| 3 | `cyrius distlib --all` regenerates the three bundles **and their `.deps` sidecars** diff-clean | each P(-1) |
 | 4 | Benchmark baseline: `cyrius bench tests/bcyr/vani.bcyr` against `bench-history.csv` | each P(-1) |
 | 5 | **External CVE / 0-day research (web)** — see scope below | each P(-1) |
 | 6 | Internal deep review — gaps, correctness, FFI struct offsets, ioctl size encoding | each P(-1) |
@@ -224,8 +267,12 @@ Each P(-1) sweep covers:
 3. **USB-audio class CVEs** — `linux-usb` ML, `sound/usb/*`.
    Relevant when device handle came from a USB sound card via
    yukti.
-4. **PulseAudio / PipeWire CVEs** — N/A (vani is ioctl-only),
-   but record the answer rather than skip the question.
+4. **PulseAudio / PipeWire CVEs** — N/A for `vani.cyr` and
+   `vani-core.cyr` (ioctls only), but record the answer rather
+   than skip the question. For the module `vani-pipewire`:
+   reports on CLIENTS of PulseAudio's native protocol (libpulse,
+   its bindings, other clients), each held against the table in
+   the [module's audit](../audit/2027-01-01-v1.3.7-pipewire-audit.md).
 5. **Cyrius compiler CVEs** — track cyrius CHANGELOG for
    security-tagged entries.
 6. **Static analysis sweep** — re-run `cyrius vet` +

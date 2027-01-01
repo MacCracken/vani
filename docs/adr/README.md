@@ -33,3 +33,4 @@ new contributor reading the diff, write an ADR.
 | [0003](0003-no-windows-pe-target.md) | Windows/PE is not a supported vani target | Accepted |
 | [0004](0004-recovery-policy-seam.md) | Split recovery policy from transport; decline a mockable ioctl seam | Accepted |
 | [0005](0005-nonblocking-pcm-open.md) | Open PCM nodes `O_NONBLOCK`, then clear it before the first PREPARE | Accepted |
+| [0006](0006-a-module-for-the-sound-server.md) | A module of its own plays through the desktop's sound server | Accepted |

@@ -18,10 +18,15 @@
 - **Two distribution profiles** — the full `vani_*` surface, or the
   raw `audio_*` core bundle (open / set_params / write / read / drain /
   close) for consumers that need no more
+- **Beside other programs on a desktop** — the module `vani-pipewire`, a
+  bundle of its own, plays through the sound server that has the card
+  (PipeWire or PulseAudio; Linux), since 1.3.7
 
 ## Design
 
-- **Direct ALSA ioctls** — no PulseAudio, no PipeWire, no middleware.
+- **Direct ALSA ioctls** — no PulseAudio, no PipeWire, no middleware. The one
+  exception is the module `vani-pipewire`, which the other bundles do not know
+  ([ADR 0006](docs/adr/0006-a-module-for-the-sound-server.md)).
 - **Single audio authority in stdlib** — vani owns the full stack from
   raw ALSA ioctls (`src/alsa.cyr`) up through typed errors, ring buffer
   and XRUN recovery. Cyrius bundles vani as `lib/vani.cyr`, so
@@ -59,6 +64,9 @@ src/
   playback.cyr  — write path with XRUN recovery
   capture.cyr   — read path with XRUN recovery
   mixer.cyr     — control device (volume / mute)
+
+  pipewire.cyr       — the module vani-pipewire: playing through the
+  pipewire_wire.cyr    desktop's sound server. Not in lib.cyr
 ```
 
 ## Layered model
@@ -74,6 +82,71 @@ yukti scans /dev/snd/ and /proc/asound/
         → vani_play / vani_record move PCM frames in or out
           → on XRUN → prepare → retry once; on disconnect → fail, no retry
 ```
+
+## Beside a browser
+
+On most desktops PipeWire has the card while anything plays. Then
+`audio_open_playback` answers 0, and a program that got the card first would
+silence everybody else. Ask the sound server first and the card second:
+
+```cyrius
+include "lib/vani.cyr"
+include "lib/vani-pipewire.cyr"
+
+var snd = 0;       # the stream at the sound server, or 0
+var card = 0;      # the card itself, when no server answered
+
+fn sound_open(cardno, device): i64 {
+    snd = vani_pipewire_open(48000, 2, SND_PCM_FORMAT_S16_LE, "my game", 0, 1000);
+    if (snd > 0) { return 0; }
+    snd = 0;
+    card = audio_open_playback(cardno, device);
+    if (card == 0) { return 0 - 1; }                     # silent, as before
+    if (audio_set_params(card, 48000, 2, 16) >= 0) {
+        if (audio_prepare(card) >= 0) { return 0; }
+    }
+    audio_close(card);
+    card = 0;
+    return 0 - 1;
+}
+
+# How many of the frames it took.
+fn sound_write(buf, frames): i64 {
+    if (snd != 0) { return vani_pipewire_write(snd, buf, frames); }
+    return audio_write_nb(card, buf, frames);            # -1 while card is 0
+}
+```
+
+| Call | Answers |
+|---|---|
+| `vani_pipewire_open(rate, channels, alsa_fmt, name, buffer_frames, wait_ms)` | a handle, or a negative error |
+| `vani_pipewire_write(s, buf, frames)` | the frames it took. Never waits |
+| `vani_pipewire_avail(s)` | how many frames there is room for now |
+| `vani_pipewire_wait(s, wait_ms)` | the same, but sleeps until there is room |
+| `vani_pipewire_delay(s)` | in how many frames the next one written is heard: the clock of a film is what was written, less this |
+| `vani_pipewire_drain(s)` | 1 when everything was heard, 0 until then |
+| `vani_pipewire_state(s)`, `_xrun_count(s)`, `_buffer_frames(s)`, `_error(s)` | what the stream does, how often it ran empty, its buffer, why it ended |
+| `vani_pipewire_close(s)`, `vani_pipewire_err_name(code)` | 0; an error in words |
+
+- 8,000 to 192,000 frames a second, one or two channels, `S16_LE` or
+  `FLOAT_LE`. The server converts to what the card has.
+- One thread. Nothing waits but `open` and `wait`, each at most as long as it
+  is told. When the server goes, or the user ends the stream in the mixer, every
+  call says so with a negative number.
+- ⚠ A short sound needs `drain`: until the buffer is full or somebody says that
+  no more comes, it does not start.
+- On Linux `audio_write_nb` is the blocking write, so the last line above waits
+  there. On AGNOS there is no such server: the open answers -38, and the same
+  program plays on the card.
+- `vani-pipewire.cyr` needs nothing of `vani.cyr`, and a program can include it
+  alone. The comments in it are its manual.
+
+## The optimized build
+
+vani is source that your program compiles, so the switch is your program's own:
+`cyrius build --release` (cyrius 6.8.8 or newer, x86_64) optimizes vani with it.
+Over the 16 benches that is 0.51 of the instructions and 0.80 of the time of
+vani 1.3.6 on cyrius 6.8.7; the tests and fuzzers run in both builds.
 
 ## Hardware targets
 
@@ -122,8 +195,10 @@ Current versions and per-consumer detail live in
 cyrius deps                                       # populate lib/ from the pinned snapshot
 cyrius build programs/smoke.cyr build/vani_smoke  # link-check
 cyrius test tests/tcyr/vani.tcyr                  # CPU suite
+cyrius test tests/tcyr/vani_pipewire.tcyr         # the module, against a pretend sound server
+cyrius fuzz                                       # and against one that lies
 cyrius bench tests/bcyr/vani.bcyr                 # CPU benches
-cyrius distlib && cyrius distlib core             # → dist/vani.cyr, dist/vani-core.cyr
+cyrius distlib --all                              # → dist/vani.cyr, vani-core.cyr, vani-pipewire.cyr
 ```
 
 The toolchain version is pinned by `cyrius = "X.Y.Z"` in `cyrius.cyml`

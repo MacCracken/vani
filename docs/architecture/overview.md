@@ -20,6 +20,19 @@ stdlib syscalls.cyr — open/close/ioctl/read/write
 Linux ALSA kernel module
 ```
 
+Beside it stands the module `vani-pipewire`, which the code above does not
+know and which does not know it ([below](#vani-pipewire)):
+
+```
+consumer
+    ↓
+vani-pipewire  — a bundle of its own (lib/vani-pipewire.cyr), Linux
+    ├─ src/pipewire.cyr       the calls, the states, the socket
+    └─ src/pipewire_wire.cyr  the bytes of the protocol
+    ↓
+the desktop's sound server (PipeWire, PulseAudio), over its unix socket
+```
+
 Vani is the **single audio authority in stdlib** — same model as
 mabda for GPU. The raw ALSA ioctl primitives (`audio_*`) live in
 `src/alsa.cyr` rather than a separate stdlib `audio.cyr`. This was
@@ -193,15 +206,64 @@ descriptor, not a second argument. It was `(desc, direction)` before
 vani never scans for hardware. yukti finds it. vani uses it.
 
 
+## vani-pipewire
+
+Playing through the sound server that has the card. Why it exists and why it
+stands apart: [ADR 0006](../adr/0006-a-module-for-the-sound-server.md). How to
+use it: the README, "Beside a browser", and the comments above its calls.
+
+**One thread, no waiting.** Every call begins with `_vpw_pump`: send what is
+left over, read what is there (16 reads at most), act on each whole packet,
+and only when nothing more is there look at the clock. In that order, because
+a program that stood in a debugger for a minute finds the answer waiting and
+must not blame the server. `open` and `wait` sleep between two pumps, at most
+250 ms at a time.
+
+**States.** `AUTH → NAME → CREATE → READY → DEAD`. The three first are one
+question each. The first error stays, and the handle does not come back.
+
+**Room** is what the server asked for, added up, less what was written. More
+is never written. A frame of sound that the socket takes in part is kept and
+sent to its end before anything else, and until then there is no room: nothing
+is torn.
+
+**The delay** is asked for every 250 ms, which is also the sign of life: 5
+seconds without an answer end the stream. The answer speaks about exactly the
+bytes written before the question, since the socket keeps the order, and about
+the moment in the middle of its way. From there the time is taken off while
+the stream plays and what is written is added. While it plays on, a small
+difference moves the value by an eighth, because PipeWire measures once a
+cycle.
+
+Four things that only the real servers showed, or that are theirs:
+
+- **PulseAudio needs the credentials with the message.** It accepts a client
+  and asks the kernel for them after that (`SO_PASSCRED`). What is sent
+  between the two has none, and it refuses. So the module sets the same option
+  on its own socket, and the kernel always adds them.
+- **PipeWire says UNDERFLOW after a drain,** when its card plays on for a
+  moment. The module does not count that as running empty.
+- **PipeWire can drop a stream that failed without a word.** The next question
+  for the delay is then answered "no such entity", and the module says `GONE`.
+- **PulseAudio's null output renders up to 2 seconds of silence ahead** when
+  nothing plays. A stream that starts then is heard after that, and the delay
+  says so. A card does not do this.
+
+**The tests** play both sides in one thread, over a socket pair and by a clock
+that they move themselves (`tests/pipewire/`). `scripts/pipewire-judges.sh`
+asks the ones who did not write it: libpulse's `pacat`, PulseAudio and
+PipeWire.
+
 ## Distribution profiles
 
-Two bundles come out of `cyrius distlib`, both committed and both
+Three bundles come out of `cyrius distlib --all`, all committed and all
 drift-gated in CI (bundles *and* their `.deps` sidecars):
 
 | Profile | File | Contents | Symbols |
 |---------|------|----------|---------|
 | full | `dist/vani.cyr` | all eight modules — the whole `vani_*` surface | 118 |
 | core | `dist/vani-core.cyr` | `src/alsa.cyr` alone — the raw `audio_*` PCM shim | 25 |
+| pipewire | `dist/vani-pipewire.cyr` | `src/pipewire_wire.cyr` and `src/pipewire.cyr` — the module for the desktop's sound server | 12 |
 
 The core profile exists because `src/alsa.cyr` is **self-contained by
 construction**: zero cross-module references in its source. That is a
