@@ -505,6 +505,12 @@ fn test_other_format() {
     t_end(0);
     var fd = t_server(35);
     var srv: *PretendServer = ps_of(_t_srv);
+    srv.id_lie = 0xFFFFFFFF - 7;
+    var e = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 1000);
+    assert_eq(e, VANI_PIPEWIRE_PROTOCOL, "the number of a message as the number of our stream");
+    t_end(0);
+    fd = t_server(35);
+    srv = ps_of(_t_srv);
     srv.no_name = 1;
     var s = t_open_as(fd, 48000, 2, SND_PCM_FORMAT_S16_LE, 0, 1000);
     assert(s > 0, "an output without a name is fine");

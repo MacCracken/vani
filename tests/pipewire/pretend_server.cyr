@@ -61,6 +61,7 @@ struct PretendServer {
     fmt_lie: i64;
     chan_lie: i64;
     map_lie: i64;
+    id_lie: i64;
     no_name: i64;        # 1: it has no name for the output (PipeWire does that)
     missing_lie: i64;    # bytes that it asks for at first, 0: the truth
     drip: i64;           # bytes that it sends in a step, 0: all
@@ -480,7 +481,7 @@ fn ps_on_create(s: *PretendServer, tag): i64 {
     s.req = s.tlen;
     if (s.missing_lie != 0) { s.req = s.missing_lie; }
     ps_reply(s, tag);
-    pk_u32(s, 7);
+    pk_u32(s, 7 + s.id_lie);
     pk_u32(s, 42);
     pk_u32(s, s.req);
     ps_buffer_values(s);
