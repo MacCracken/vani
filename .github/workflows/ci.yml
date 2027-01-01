@@ -51,7 +51,7 @@ jobs:
       # vani is ALL-STDLIB (yukti/patra folded into cyrius 6.4.3; no git
       # deps), and cyrius.lock IS committed: since cyrius 6.5.16 `cyrius
       # deps` locks the stdlib snapshot it vendors into lib/ (50 leaves at
-      # the 6.8.7 pin). This step used to say no lock was committed while
+      # the 6.8.8 pin). This step used to say no lock was committed while
       # one was, and that lock had gone stale: 112 rows, 67 of them for
       # leaves the pin does not vendor, written from a lib/ that was never
       # cleared. `--verify` now hashes the fresh lib/ against the committed
@@ -68,7 +68,7 @@ jobs:
         # Treat any warning as a failure (fail on any cyrlint "  warn " line).
         run: |
           fail=0
-          for f in src/*.cyr programs/*.cyr tests/tcyr/*.tcyr tests/bcyr/*.bcyr; do
+          for f in src/*.cyr programs/*.cyr tests/tcyr/*.tcyr tests/bcyr/*.bcyr tests/pipewire/*.cyr fuzz/*.fcyr; do
             out=$(cyrius lint "$f" 2>&1)
             echo "$out"
             if echo "$out" | grep -qE '^\s*warn '; then
@@ -106,7 +106,7 @@ jobs:
         # continuation-indent reflow), so cyrfmt is the weaker check.
         run: |
           fail=0
-          for f in src/*.cyr programs/*.cyr tests/tcyr/*.tcyr tests/bcyr/*.bcyr; do
+          for f in src/*.cyr programs/*.cyr tests/tcyr/*.tcyr tests/bcyr/*.bcyr tests/pipewire/*.cyr fuzz/*.fcyr; do
             if ! cyrius fmt "$f" --check > /dev/null 2>&1; then
               echo "needs fmt: $f"
               fail=1
@@ -136,17 +136,25 @@ jobs:
         # The core snapshot (docs/api-surface.core.snapshot, 25 symbols)
         # is deliberately NOT gated here: it is derived from src/alsa.cyr
         # alone and `--scope=project` walks the whole tree, so it reports
-        # 118 against a 25-symbol baseline. The distlib drift gate below
+        # 130 against a 25-symbol baseline. The distlib drift gate below
         # already catches any change to the core bundle's contents.
-        run: cyrius_api_surface --scope=project
+        #
+        # The module vani-pipewire has a snapshot of its own (1.3.7), which
+        # has to be exactly its part of the whole one.
+        run: |
+          cyrius_api_surface --scope=project
+          grep '^pipewire' docs/api-surface.snapshot | diff - docs/api-surface.pipewire.snapshot \
+            || { echo "docs/api-surface.pipewire.snapshot is not the module's part of docs/api-surface.snapshot"; exit 1; }
 
       - name: Verify dist bundles are in sync with src/
-        # Both profiles regenerate cleanly. `core` is the raw audio_* PCM
-        # subset (src/alsa.cyr, both directions) introduced in 0.9.1 — see
-        # cyrius-doom/docs/proposals/vani-audio-core-profile.md.
+        # All three profiles regenerate cleanly. `core` is the raw audio_*
+        # PCM subset (src/alsa.cyr, both directions) introduced in 0.9.1 —
+        # see cyrius-doom/docs/proposals/vani-audio-core-profile.md.
+        # `pipewire` is the module for the desktop's sound server (1.3.7).
         run: |
           cyrius distlib
           cyrius distlib core
+          cyrius distlib pipewire
           # Covers the .deps sidecars as well as the .cyr bundles. The
           # sidecars are what a consumer's `cyrius deps` reads to resolve
           # vani's stdlib leaves, so a stale one breaks downstream builds
@@ -155,16 +163,22 @@ jobs:
           # forces a distlib run that rewrites the sidecars in the same
           # operation — but "in practice" is not a gate. Added at 1.2.2.
           fail=0
-          for bundle in dist/vani.cyr dist/vani-core.cyr \
-                        dist/vani.deps dist/vani-core.deps; do
+          for bundle in dist/vani.cyr dist/vani-core.cyr dist/vani-pipewire.cyr \
+                        dist/vani.deps dist/vani-core.deps dist/vani-pipewire.deps; do
             if ! git diff --quiet "$bundle"; then
-              echo "ERROR: $bundle is stale. Run 'cyrius distlib [core]' and commit the result."
+              echo "ERROR: $bundle is stale. Run 'cyrius distlib --all' and commit the result."
               git --no-pager diff "$bundle" | head -40
               fail=1
             fi
           done
           [ $fail -eq 0 ] || exit 1
           echo "dist bundles match src/"
+
+      - name: vani-pipewire stands beside the other bundles
+        # ADR 0006: the module is the one exception to "direct ALSA ioctls
+        # only", so vani.cyr and vani-core.cyr hold nothing of it, it holds
+        # nothing of them, and a program includes both in either order.
+        run: ./scripts/bundle-split.sh
 
       - name: Build smoke (DCE)
         run: |
@@ -240,11 +254,12 @@ jobs:
         # variable is a hard error there, but an undefined FUNCTION is
         # only a warning, so stderr is checked for warnings too. smoke
         # covers the full include chain; vanitone is the core-profile
-        # program that runs on agnos.
+        # program that runs on agnos; pipewire_tone is a program that asks
+        # a sound server first, which agnos answers with "not here".
         run: |
           mkdir -p build
           fail=0
-          for p in smoke vanitone; do
+          for p in smoke vanitone pipewire_tone; do
             if ! CYRIUS_DCE=1 cyrius build --agnos "programs/$p.cyr" "build/vani_$p-agnos" 2> "build/agnos-$p.err" > /dev/null; then
               echo "::error::$p (agnos): build failed"; cat "build/agnos-$p.err"; fail=1
             elif grep -q 'warning' "build/agnos-$p.err"; then
@@ -266,6 +281,56 @@ jobs:
         # review found those paths reachable by no test.
         run: cyrius test tests/tcyr/vani_fake_kernel.tcyr
 
+      - name: Test (vani-pipewire)
+        # The module for the desktop's sound server against a pretend one,
+        # in one thread and by a clock of its own (1.3.7). No device, no
+        # sound, and no server of the machine it runs on. The count goes to
+        # a file: the optimized build has to reach the same.
+        run: |
+          mkdir -p build
+          for t in vani_pipewire vani_pipewire_find; do
+            cyrius test tests/tcyr/$t.tcyr > build/$t.out 2>&1 || { cat build/$t.out; exit 1; }
+            tail -n 1 build/$t.out
+          done
+
+      - name: Fuzz (vani-pipewire)
+        # What a server must never send: single packets that end at the end
+        # of a page, and whole conversations with changed bytes.
+        run: cyrius fuzz
+
+      - name: Tests and fuzz harnesses in the optimized build
+        # 1.3.7. With CYRIUS_RELEASE=1 (what `cyrius build --release` sets,
+        # cyrius 6.8.8) the compiler writes nearly every function a second
+        # time, with its values in registers, and a program that includes
+        # vani may ship that code. A toolchain that does not know the switch
+        # would run the plain build twice and pass, so a program has to come
+        # out as other bytes first; then every suite has to pass as many
+        # assertions as in its plain run.
+        run: |
+          mkdir -p build
+          CYRIUS_RELEASE=0 cyrius build programs/pipewire_probe.cyr build/probe_plain > /dev/null
+          CYRIUS_RELEASE=1 cyrius build programs/pipewire_probe.cyr build/probe_optimized > /dev/null
+          if cmp -s build/probe_plain build/probe_optimized; then
+            echo "CYRIUS_RELEASE=1 builds the same program as CYRIUS_RELEASE=0: nothing was optimized"; exit 1
+          fi
+          for t in vani vani_fake_kernel vani_pipewire vani_pipewire_find vani_raw_include; do
+            cyrius test tests/tcyr/$t.tcyr > build/$t.plain 2>&1 || { cat build/$t.plain; exit 1; }
+            CYRIUS_RELEASE=1 cyrius test tests/tcyr/$t.tcyr > build/$t.optimized 2>&1 || { cat build/$t.optimized; exit 1; }
+            plain=$(grep -a ' passed, 0 failed' build/$t.plain | tail -n 1)
+            optimized=$(grep -a ' passed, 0 failed' build/$t.optimized | tail -n 1)
+            echo "$t: $optimized"
+            [ -n "$plain" ] && [ "$plain" = "$optimized" ] || { echo "$t: the plain run has '$plain'"; exit 1; }
+          done
+          CYRIUS_RELEASE=1 ./scripts/agnos-model-test.sh
+          CYRIUS_RELEASE=1 cyrius fuzz
+
+      - name: Install qemu-user
+        # A step of its own, so that a run that cannot install packages
+        # still makes the tests below with the qemu that it has.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+
       - name: Test (aarch64 and riscv64, qemu-user)
         # The suite's aarch64 run — the only coverage of the aarch64
         # syscall peers the open path and the FIFO tests go through —
@@ -275,12 +340,12 @@ jobs:
         # /usr/bin/qemu-riscv64 out of the same package. riscv64 since
         # 1.3.5, the first pin whose release has cycc_riscv64.
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user
-          cyrius test --aarch64 tests/tcyr/vani.tcyr
-          cyrius test --aarch64 tests/tcyr/vani_fake_kernel.tcyr
-          cyrius test --riscv64 tests/tcyr/vani.tcyr
-          cyrius test --riscv64 tests/tcyr/vani_fake_kernel.tcyr
+          for arch in aarch64 riscv64; do
+            for t in vani vani_fake_kernel vani_pipewire vani_pipewire_find; do
+              cyrius test --$arch tests/tcyr/$t.tcyr
+            done
+            ./scripts/bundle-split.sh --$arch
+          done
 
       - name: Test (x86_64 without an invariant TSC)
         # vani_observability_enable refuses (-1) on such a CPU, because
@@ -349,12 +414,65 @@ jobs:
           cp tests/tcyr/vani_raw_include.tcyr "$d/tests/tcyr/"
           printf '[package]\nname = "vani-raw-include"\nversion = "0.0.0"\nlanguage = "cyrius"\ncyrius = "%s"\n' "$pin" > "$d/cyrius.cyml"
           (cd "$d" && cyrius test tests/tcyr/vani_raw_include.tcyr)
+          (cd "$d" && CYRIUS_RELEASE=1 cyrius test tests/tcyr/vani_raw_include.tcyr)
+
+      - name: Install pacat
+        run: sudo apt-get install -y -qq pulseaudio-utils
+
+      - name: The real libpulse client against the pretend server
+        # The pretend server and the module have one author, so somebody
+        # else has to agree with the server: pacat plays a second to it.
+        run: ./scripts/pipewire-judges.sh
 
       - name: Bench
         # Bench results land on stdout; CI only verifies the suite
         # runs without crashing. Trend tracking lives in
         # bench-history.csv (manual updates per minor cut).
         run: cyrius bench tests/bcyr/vani.bcyr
+
+  sound-servers:
+    # The module against PulseAudio and PipeWire themselves, each with one
+    # output that plays nothing and without a card (1.3.7). What the tests
+    # cannot show is what a real server does: this found that PulseAudio
+    # refuses one opening in ten when the socket does not say who we are.
+    name: Real sound servers, no device
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Cyrius toolchain
+        run: |
+          CYRIUS_VERSION="$(grep -oP '(?<=^cyrius = ")[^"]+' cyrius.cyml)"
+          curl -sLO "https://github.com/MacCracken/cyrius/releases/download/$CYRIUS_VERSION/cyrius-$CYRIUS_VERSION-x86_64-linux.tar.gz"
+          tar xzf "cyrius-$CYRIUS_VERSION-x86_64-linux.tar.gz"
+          CYRIUS_DIR="cyrius-$CYRIUS_VERSION-x86_64-linux"
+          mkdir -p "$HOME/.cyrius/versions/$CYRIUS_VERSION/bin" "$HOME/.cyrius/versions/$CYRIUS_VERSION/lib"
+          cp "$CYRIUS_DIR/bin/"* "$HOME/.cyrius/versions/$CYRIUS_VERSION/bin/" 2>/dev/null || true
+          cp -r "$CYRIUS_DIR/lib/"* "$HOME/.cyrius/versions/$CYRIUS_VERSION/lib/" 2>/dev/null || true
+          chmod +x "$HOME/.cyrius/versions/$CYRIUS_VERSION/bin/"* 2>/dev/null || true
+          ln -sfn "$HOME/.cyrius/versions/$CYRIUS_VERSION/bin" "$HOME/.cyrius/bin"
+          ln -sfn "$HOME/.cyrius/versions/$CYRIUS_VERSION/lib" "$HOME/.cyrius/lib"
+          echo "$CYRIUS_VERSION" > "$HOME/.cyrius/current"
+          echo "$HOME/.cyrius/bin" >> $GITHUB_PATH
+          echo "CYRIUS_HOME=$HOME/.cyrius" >> $GITHUB_ENV
+
+      - name: Resolve dependencies
+        run: cyrius deps
+
+      - name: Install PulseAudio
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends pulseaudio pulseaudio-utils
+
+      - name: PulseAudio
+        run: ./scripts/pipewire-judges.sh pulseaudio
+
+      - name: Install PipeWire
+        # apt takes PulseAudio away where the two exclude each other.
+        run: sudo apt-get install -y -qq --no-install-recommends pipewire pipewire-pulse wireplumber pulseaudio-utils
+
+      - name: PipeWire
+        run: ./scripts/pipewire-judges.sh pipewire
 
   security:
     name: Security Scan

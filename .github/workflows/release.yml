@@ -80,12 +80,16 @@ jobs:
           echo "vani_smoke-aarch64: $(wc -c < build/vani_smoke-aarch64) bytes"
 
       - name: Test
-        run: cyrius test tests/tcyr/vani.tcyr
+        run: |
+          cyrius test tests/tcyr/vani.tcyr
+          cyrius test tests/tcyr/vani_pipewire.tcyr
+          cyrius test tests/tcyr/vani_pipewire_find.tcyr
 
-      - name: Regenerate dist bundles (full + core)
+      - name: Regenerate dist bundles (full + core + pipewire)
         run: |
           cyrius distlib
           cyrius distlib core
+          cyrius distlib pipewire
 
       - name: Clean toolchain artifacts
         run: rm -f cyrius-*.tar.gz
@@ -106,6 +110,9 @@ jobs:
           # cyrius-doom/docs/proposals/vani-audio-core-profile.md.
           cp dist/vani.cyr "vani-${TAG}.cyr"
           cp dist/vani-core.cyr "vani-${TAG}-core.cyr"
+          # The module for the desktop's sound server (PipeWire, PulseAudio),
+          # beside either of the two.
+          cp dist/vani-pipewire.cyr "vani-${TAG}-pipewire.cyr"
           # vani has no CLI binary, but the smoke ELFs are the build
           # proof — ship them so consumers can sanity-check the toolchain
           # produced a working linked artifact for this tag on each arch.

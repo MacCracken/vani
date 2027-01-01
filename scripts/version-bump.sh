@@ -18,8 +18,8 @@
 # with "nothing to do" and no CHANGELOG section.
 #
 # After running:
-#   - cyrius distlib && cyrius distlib core  (both bundles carry the version
-#     line in their header; CI's drift gate checks both).
+#   - cyrius distlib --all  (all three bundles carry the version line in
+#     their header; CI's drift gate checks them).
 #   - Review the diff (git diff VERSION CHANGELOG.md dist/).
 #   - Commit + tag + push when ready.
 
@@ -73,7 +73,7 @@ echo "CHANGELOG.md: '## [Unreleased]' → '## [$NEW] — $DATE' (with new empty 
 echo
 echo "Next:"
 echo "  cd $ROOT"
-echo "  cyrius distlib && cyrius distlib core   # regenerate both bundles"
+echo "  cyrius distlib --all   # regenerate the three bundles"
 echo "  git diff VERSION CHANGELOG.md dist/"
 echo "  git add -A && git commit -m 'release $NEW'"
 echo "  git tag $NEW && git push --tags"

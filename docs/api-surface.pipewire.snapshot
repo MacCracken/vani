@@ -1,0 +1,12 @@
+pipewire::vani_pipewire_avail/1
+pipewire::vani_pipewire_buffer_frames/1
+pipewire::vani_pipewire_close/1
+pipewire::vani_pipewire_delay/1
+pipewire::vani_pipewire_drain/1
+pipewire::vani_pipewire_err_name/1
+pipewire::vani_pipewire_error/1
+pipewire::vani_pipewire_open/6
+pipewire::vani_pipewire_state/1
+pipewire::vani_pipewire_wait/2
+pipewire::vani_pipewire_write/3
+pipewire::vani_pipewire_xrun_count/1
