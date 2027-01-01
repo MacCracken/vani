@@ -1,0 +1,81 @@
+# tests/pipewire/pretend_main.cyr — the pretend server as a program of
+# its own, for a real client (scripts/pipewire-judges.sh)
+#
+#   pretend pattern <bytes>                    the sound that it expects, on stdout
+#   pretend serve <socket> <version> <bytes>   serve one client, then judge it
+#
+# PASS (exit 0) needs: nothing malformed, no byte that was not asked for,
+# exactly <bytes> bytes, each the one of the pattern, and all of them
+# "heard". It opens no device and makes no sound.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/freelist.cyr"
+include "lib/args.cyr"
+include "lib/fmt.cyr"
+include "tests/pipewire/pretend_server.cyr"
+
+fn say(name, n): i64 {
+    sys_write(1, name, strlen(name));
+    fmt_int(n);
+    return 0;
+}
+
+fn serve(path, version, want): i64 {
+    var sa[128];
+    memset(&sa, 0, 128);
+    store16(&sa, 1);
+    var n = strlen(path);
+    if (n > 107) { return 2; }
+    memcpy(&sa + 2, path, n);
+    var l = sys_socket(1, 0x80001, 0);
+    if (sys_bind(l, &sa, 3 + n) < 0) { return 2; }
+    if (sys_listen(l, 4) < 0) { return 2; }
+    if (fd_wait_ready(l, 0, 15000) != 1) { return 3; }         # nobody came
+    var h = ps_new(sys_accept4(l, 0, 0, 0x800), version);
+    var s: *PretendServer = ps_of(h);
+    var end = sys_clock_monotonic_ns() + 30000000000;
+    var there = 1;
+    while (there == 1 && sys_clock_monotonic_ns() < end) {
+        fd_wait_ready(s.fd, 0, 2);
+        there = ps_step(h, sys_clock_monotonic_ns());
+    }
+    say("version ", s.eff);
+    say(", rate ", s.rate);
+    say(", channels ", s.channels);
+    say(", bytes ", s.w);
+    say(" in ", s.blocks);
+    say(" blocks, heard ", s.r);
+    say(", malformed ", s.bad + s.other);
+    say(", unasked ", s.unasked);
+    say(", wrong ", s.wrong_bytes);
+    say(", messages ", s.asked);
+    sys_write(1, "\n", 1);
+    if (s.bad + s.other + s.unasked + s.wrong_bytes != 0) { return 1; }
+    if (s.w != want || s.r != want) { return 1; }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    args_init();
+    if (argc() == 3) {
+        var n = atoi(argv(2));
+        var buf = alloc(n + 8);
+        ps_fill(buf, 0, n);
+        var at = 0;
+        while (at < n) {
+            var k = sys_write(1, buf + at, n - at);
+            if (k <= 0) { return 1; }
+            at = at + k;
+        }
+        return 0;
+    }
+    if (argc() != 5) { return 2; }
+    return serve(argv(2), atoi(argv(3)), atoi(argv(4)));
+}
+
+var r = main();
+sys_exit(r);

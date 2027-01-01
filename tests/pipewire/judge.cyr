@@ -1,0 +1,213 @@
+# tests/pipewire/judge.cyr — the module against a real sound server with
+# an output that plays nothing (scripts/pipewire-judges.sh --servers)
+#
+#   judge play [ms]         half a second of silence and then a known noise
+#                           (48,000 frames of it, or ms), then drain
+#   judge until-it-dies     play until the server goes: GONE or TIMEOUT
+#   judge find <file>       the noise, whole and in order, in a recording
+#
+# ⛔ `play` is noise, and it goes to the server that the environment names.
+# So it runs only with VANI_PIPEWIRE_JUDGE=null-sink, which the script sets
+# beside the environment of the server that it started itself.
+
+include "src/lib.cyr"
+include "src/pipewire_wire.cyr"
+include "src/pipewire.cyr"
+
+fn say(s) { sys_write(1, s, strlen(s)); return 0; }
+fn num(name, n) { say(name); fmt_int(n); return 0; }
+
+# PulseAudio's monitor can lose the first moment of a stream, so that much
+# silence goes first.
+const LEAD = 24000;
+
+# The sample of frame i: quiet, and no two places are alike for long.
+# The right channel is its negative.
+fn sample(i): i64 {
+    if (i < 0) { return 0; }
+    var x = (i * 40503 + 12345) & 0xFFFFFFFF;
+    x = x ^ (x >> 7) ^ (i >> 3) * 2654435;
+    return (x & 1023) - 512;
+}
+
+fn fill(buf, from, frames): i64 {
+    var i = 0;
+    while (i < frames) {
+        var v = sample(from + i);
+        store16(buf + i * 4, v);
+        store16(buf + i * 4 + 2, 0 - v);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn broke(what, e): i64 {
+    say(what);
+    say(": ");
+    say(vani_pipewire_err_name(e));
+    say("\n");
+    return 1;
+}
+
+fn open_it(): i64 {
+    var t0 = clock_now_ns();
+    var s = vani_pipewire_open(48000, 2, SND_PCM_FORMAT_S16_LE, "vani judge", 0, 15000);
+    num("open: ", (clock_now_ns() - t0) / 1000);
+    say(" us\n");
+    return s;
+}
+
+fn play(frames): i64 {
+    var s = open_it();
+    if (s < 0) { return broke("open", s); }
+    num("buffer ", vani_pipewire_buffer_frames(s));
+    num(", room ", vani_pipewire_avail(s));
+    say("\n");
+    var buf = alloc(19200);
+    var done = 0;
+    var t0 = clock_now_ns();
+    var least = 1 << 40;
+    var most = 0;
+    var longest = 0;
+    var heard = 0;                     # the clock of a film, and how far it went back
+    var back = 0;
+    while (done < frames) {
+        var n = vani_pipewire_wait(s, 2000);
+        if (n < 0) { return broke("wait", n); }
+        if (n == 0) { return broke("no room in 2 s", VANI_PIPEWIRE_TIMEOUT); }
+        if (n > 4800) { n = 4800; }
+        if (n > frames - done) { n = frames - done; }
+        fill(buf, done - LEAD, n);
+        var t = clock_now_ns();
+        n = vani_pipewire_write(s, buf, n);
+        if (clock_now_ns() - t > longest) { longest = clock_now_ns() - t; }
+        if (n < 0) { return broke("write", n); }
+        done = done + n;
+        var d = vani_pipewire_delay(s);
+        if (d < least) { least = d; }
+        if (d > most) { most = d; }
+        if (heard - (done - d) > back) { back = heard - (done - d); }
+        heard = done - d;
+    }
+    num("wrote ", done);
+    num(" in ms ", (clock_now_ns() - t0) / 1000000);
+    num(", delay ", least);
+    num(" to ", most);
+    num(", at most ", back);
+    num(" back, longest write in us ", longest / 1000);
+    num(", ran empty ", vani_pipewire_xrun_count(s));
+    say("\n");
+    var turns = 0;
+    var e = vani_pipewire_drain(s);
+    while (e == 0 && turns < 100) {
+        vani_pipewire_wait(s, 100);
+        e = vani_pipewire_drain(s);
+        turns = turns + 1;
+    }
+    num("drained ", e);
+    num(" after ms ", (clock_now_ns() - t0) / 1000000);
+    num(", state ", vani_pipewire_state(s));
+    num(", ran empty ", vani_pipewire_xrun_count(s));
+    say("\n");
+    if (e < 0) { return broke("drain", e); }
+    if (e == 0) { return broke("the drain did not end", VANI_PIPEWIRE_TIMEOUT); }
+    # A second sound through the same stream, shorter than the buffer.
+    fill(buf, 0, 480);
+    if (vani_pipewire_write(s, buf, 480) != 480) { return broke("a second sound", vani_pipewire_error(s)); }
+    turns = 0;
+    e = 0;
+    while (e == 0 && turns < 100) {
+        vani_pipewire_wait(s, 100);
+        e = vani_pipewire_drain(s);
+        turns = turns + 1;
+    }
+    if (e != 1) { return broke("the second drain", e); }
+    vani_pipewire_close(s);
+    # the buffer that was asked for, and 200 ms for the card and the cycle
+    if (least < 0 || most > 4800 + 9600) { return broke("the delay cannot be", 5); }
+    if ((clock_now_ns() - t0) / 1000000 < frames / 48 - 200) { return broke("faster than sound", 5); }
+    return 0;
+}
+
+fn until_it_dies(): i64 {
+    var s = open_it();
+    if (s < 0) { return broke("open", s); }
+    var buf = alloc(19200);
+    memset(buf, 0, 19200);
+    say("playing\n");
+    var t0 = clock_now_ns();
+    var n = 0;
+    while (n >= 0 && clock_now_ns() - t0 < 30000000000) {
+        n = vani_pipewire_wait(s, 1000);
+        if (n > 4800) { n = 4800; }
+        if (n > 0) { n = vani_pipewire_write(s, buf, n); }
+    }
+    num("ended after ms ", (clock_now_ns() - t0) / 1000000);
+    say(": ");
+    say(vani_pipewire_err_name(n));
+    say("\n");
+    vani_pipewire_close(s);
+    if (n == VANI_PIPEWIRE_GONE || n == VANI_PIPEWIRE_TIMEOUT) { return 0; }
+    return 1;
+}
+
+fn near(a, b): bool {
+    return a - b <= 1 && b - a <= 1;
+}
+
+fn at16(p): i64 {
+    var v = load16(p);
+    if (v > 32767) { v = v - 65536; }
+    return v;
+}
+
+# The recording is 48,000 frames a second, two channels, 16 bits. A server
+# that mixes in floating point may be off by one.
+fn find(path, frames): i64 {
+    var cap = 48000 * 4 * 60;
+    var buf = alloc(cap);
+    var n = file_read_all(path, buf, cap) / 4;
+    num("recorded frames ", n);
+    var first = 0;
+    var best = 0;
+    var i = 0;
+    while (i + 64 < n && best < frames) {
+        var k = 0;
+        while (k < frames && i + k < n && near(at16(buf + (i + k) * 4), sample(k))
+          && near(at16(buf + (i + k) * 4 + 2), 0 - sample(k))) {
+            k = k + 1;
+        }
+        if (k > best) {
+            best = k;
+            first = i;
+        }
+        i = i + 1;
+    }
+    num(", found in a row ", best);
+    num(" from ", first);
+    say("\n");
+    if (best == frames) { return 0; }
+    return 1;
+}
+
+fn main(): i64 {
+    alloc_init();
+    args_init();
+    if (argc() < 2) { return 2; }
+    if (streq(argv(1), "find") == 1 && argc() == 3) { return find(argv(2), 48000); }
+    var who = getenv("VANI_PIPEWIRE_JUDGE");
+    if (who == 0) { who = ""; }
+    if (streq(who, "null-sink") == 0) {
+        say("this plays noise at the server that the environment names: run scripts/pipewire-judges.sh\n");
+        return 2;
+    }
+    if (streq(argv(1), "play") == 1) {
+        if (argc() == 3) { return play(LEAD + atoi(argv(2)) * 48); }
+        return play(LEAD + 48000);
+    }
+    if (streq(argv(1), "until-it-dies") == 1) { return until_it_dies(); }
+    return 2;
+}
+
+var r = main();
+sys_exit(r);

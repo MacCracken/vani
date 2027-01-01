@@ -1,0 +1,107 @@
+# programs/pipewire_probe.cyr — the desktop's sound server, without a sound
+#
+# Opens a stream at the sound server that this desktop has (PipeWire or
+# PulseAudio), plays 200 ms of zeros and says what it learned: the buffer,
+# the delay, how often it ran empty, how long the drain took. PASS needs
+# every frame taken, a delay that can be, and a drain that ends.
+#
+# **Silent.** It writes only zero samples, and it opens no device: the
+# server has the card. The stream shows in the desktop's mixer as
+# "vani probe" for the moment that it lives.
+#
+# Run it on a desktop. Without a sound server it says so and exits 2.
+
+include "src/lib.cyr"
+include "src/pipewire_wire.cyr"
+include "src/pipewire.cyr"
+
+enum PwProbeCfg {
+    PWP_RATE   = 48000;
+    PWP_FRAMES = 9600;       # 200 ms
+}
+
+fn _puts(s) { sys_write(1, s, strlen(s)); return 0; }
+
+fn _line(name, n, unit) {
+    _puts(name);
+    fmt_int(n);
+    _puts(unit);
+    return 0;
+}
+
+fn _fail(s, what, e) {
+    _puts("PROBE FAIL — ");
+    _puts(what);
+    _puts(": ");
+    _puts(vani_pipewire_err_name(e));
+    _puts("\n");
+    vani_pipewire_close(s);
+    return 1;
+}
+
+fn main() {
+    alloc_init();
+    _puts("vani pipewire probe — silent, 200 ms at the desktop's sound server\n");
+    var t0 = clock_now_ns();
+    var s = vani_pipewire_open(PWP_RATE, 2, SND_PCM_FORMAT_S16_LE, "vani probe", 0, 2000);
+    if (s < 0) {
+        _puts("  open: ");
+        _puts(vani_pipewire_err_name(s));
+        _puts("\n");
+        if (s == VANI_PIPEWIRE_NOBODY || s == VANI_PIPEWIRE_UNSUPPORTED) {
+            _puts("PROBE SKIP — nobody to play to\n");
+            return 2;
+        }
+        return 1;
+    }
+    _line("  open:       ", (clock_now_ns() - t0) / 1000, " us\n");
+    _line("  buffer:     ", vani_pipewire_buffer_frames(s), " frames at the server\n");
+    _line("  room:       ", vani_pipewire_avail(s), " frames asked for at once\n");
+
+    var buf = alloc(PWP_FRAMES * 4);
+    memset(buf, 0, PWP_FRAMES * 4);
+    var done = 0;
+    var least = 1 << 40;
+    var most = 0;
+    var n = 0;
+    while (done < PWP_FRAMES && n >= 0) {
+        n = vani_pipewire_wait(s, 1000);
+        if (n == 0) { return _fail(s, "no room for a second", VANI_PIPEWIRE_TIMEOUT); }
+        if (n > 0) { n = vani_pipewire_write(s, buf + done * 4, PWP_FRAMES - done); }
+        if (n > 0) { done = done + n; }
+        var d = vani_pipewire_delay(s);
+        if (d >= 0) {
+            if (d < least) { least = d; }
+            if (d > most) { most = d; }
+        }
+    }
+    if (n < 0) { return _fail(s, "write", n); }
+    _line("  written:    ", done, " frames\n");
+    var t1 = clock_now_ns();
+    var turns = 0;
+    var heard = vani_pipewire_drain(s);
+    while (heard == 0 && turns < 50) {
+        vani_pipewire_wait(s, 100);
+        heard = vani_pipewire_drain(s);
+        turns = turns + 1;
+    }
+    if (heard < 0) { return _fail(s, "drain", heard); }
+    _line("  delay:      ", least, " to ");
+    _line("", most, " frames\n");
+    _line("  drained in: ", (clock_now_ns() - t1) / 1000000, " ms\n");
+    _line("  ran empty:  ", vani_pipewire_xrun_count(s), " times\n");
+    vani_pipewire_close(s);
+    if (heard != 1) {
+        _puts("PROBE FAIL — the drain did not end in 5 s\n");
+        return 1;
+    }
+    if (most > PWP_RATE * 2) {
+        _puts("PROBE FAIL — a delay of more than two seconds\n");
+        return 1;
+    }
+    _puts("PROBE PASS\n");
+    return 0;
+}
+
+var ec = main();
+sys_exit(ec);

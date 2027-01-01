@@ -1,0 +1,141 @@
+# programs/pipewire_tone.cyr — a tone beside whatever else is playing
+#
+# **Audible.** 440 Hz, a square wave at amplitude ±4000 (about -18 dBFS),
+# the one of play_tone. Check the volume before running.
+#
+# Asks the desktop's sound server first (PipeWire or PulseAudio) and the
+# card second, as a program should: a card that the server holds is busy,
+# and a card that we took would silence everybody else. It says which of
+# the two it was. What to look for on a desktop:
+#   - a browser that plays goes on, and both are heard
+#   - the mixer shows a line "vani tone"
+#   - moved to another output in the mixer, it goes on there
+#
+#   ./build/vani_pipewire_tone          200 ms
+#   ./build/vani_pipewire_tone 10000    ten seconds
+#
+# The card is card 1 device 0, as in the other programs; edit the constants
+# for your box. On AGNOS there is no such server, and it is the card.
+
+include "src/lib.cyr"
+include "src/pipewire_wire.cyr"
+include "src/pipewire.cyr"
+
+enum PwToneCfg {
+    PWT_CARD      = 1;
+    PWT_DEVICE    = 0;
+    PWT_RATE      = 48000;
+    PWT_AMPLITUDE = 4000;
+    PWT_PIECE     = 4800;        # frames made at a time
+}
+
+var _snd = 0;                    # the stream at the sound server, or 0
+var _card = 0;                   # the card itself, when no server answered
+
+fn _puts(s) { sys_write(1, s, strlen(s)); return 0; }
+
+fn _sound_open(): i64 {
+    _snd = vani_pipewire_open(PWT_RATE, 2, SND_PCM_FORMAT_S16_LE, "vani tone", 0, 2000);
+    if (_snd > 0) {
+        _puts("through the sound server\n");
+        return 0;
+    }
+    _puts("sound server: ");
+    _puts(vani_pipewire_err_name(_snd));
+    _puts("; the card itself\n");
+    _snd = 0;
+    _card = audio_open_playback(PWT_CARD, PWT_DEVICE);
+    if (_card == 0) { return 0 - 1; }
+    if (audio_set_params(_card, PWT_RATE, 2, 16) >= 0) {
+        if (audio_prepare(_card) >= 0) { return 0; }
+    }
+    audio_close(_card);
+    _card = 0;
+    return 0 - 1;
+}
+
+# All of it, however often it takes. The frames written, or an error.
+fn _sound_write(buf, frames): i64 {
+    var done = 0;
+    var n = 1;
+    while (done < frames && n > 0) {
+        if (_snd != 0) {
+            n = vani_pipewire_wait(_snd, 1000);
+            if (n > 0) { n = vani_pipewire_write(_snd, buf + done * 4, frames - done); }
+        } else {
+            n = audio_write(_card, buf + done * 4, frames - done);
+        }
+        if (n > 0) { done = done + n; }
+    }
+    if (n < 0) { return n; }
+    return done;
+}
+
+# Until the last of it was heard. 0, or an error.
+fn _sound_end(): i64 {
+    var e = 0;
+    if (_snd != 0) {
+        var turns = 0;
+        while (e == 0 && turns < 50) {
+            e = vani_pipewire_drain(_snd);
+            if (e == 0) { vani_pipewire_wait(_snd, 100); }
+            turns = turns + 1;
+        }
+        _puts("ran empty ");
+        fmt_int(vani_pipewire_xrun_count(_snd));
+        _puts(" times\n");
+        vani_pipewire_close(_snd);
+        if (e == 1) { return 0; }
+        if (e == 0) { return VANI_PIPEWIRE_TIMEOUT; }
+        return e;
+    }
+    e = audio_drain(_card);
+    audio_close(_card);
+    if (e < 0) { return e; }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    args_init();
+    var ms = 200;
+    if (argc() > 1) { ms = atoi(argv(1)); }
+    if (ms < 1 || ms > 60000) {
+        _puts("usage: vani_pipewire_tone [milliseconds, 1 to 60000]\n");
+        return 2;
+    }
+    if (_sound_open() < 0) {
+        _puts("TONE FAIL — nothing to play on\n");
+        return 1;
+    }
+    var buf = alloc(PWT_PIECE * 4);
+    var frames = PWT_RATE / 1000 * ms;
+    var at = 0;
+    while (at < frames) {
+        var n = frames - at;
+        if (n > PWT_PIECE) { n = PWT_PIECE; }
+        var i = 0;
+        while (i < n) {
+            var v = PWT_AMPLITUDE;
+            if (((at + i) % 109) >= 54) { v = 0 - PWT_AMPLITUDE; }    # 48,000 / 440
+            store16(buf + i * 4, v);
+            store16(buf + i * 4 + 2, v);
+            i = i + 1;
+        }
+        var w = _sound_write(buf, n);
+        if (w != n) {
+            _puts("TONE FAIL — write\n");
+            return 1;
+        }
+        at = at + n;
+    }
+    if (_sound_end() < 0) {
+        _puts("TONE FAIL — drain\n");
+        return 1;
+    }
+    _puts("TONE PASS\n");
+    return 0;
+}
+
+var ec = main();
+sys_exit(ec);
