@@ -934,8 +934,8 @@ fn _vpw_why(e): i64 {
     return VANI_PIPEWIRE_NOBODY;
 }
 
-# The folder must belong to this user, as libpulse asks. In another one
-# somebody else could stand in the server's place.
+# The folder must belong to this user. In another one somebody else could
+# stand in the server's place.
 fn _vpw_own(path): i64 {
     var st[STAT_BUFSZ];
     var r = sys_stat(path, &st);
@@ -968,7 +968,21 @@ fn _vpw_connect(sa, len, until): i64 {
     return 0;
 }
 
-# The socket in the user's own folder dir + sub.
+# The user who listens at the other end of fd, as the kernel noted it, or
+# a negative number.
+fn _vpw_listener(fd): i64 {
+    var who[16];                        # process, user, group: 4 bytes each
+    var n[8];
+    store64(&n, 12);
+    # getsockopt, which has no wrapper: SOL_SOCKET, SO_PEERCRED
+    var r = syscall(55, fd, 1, 17, &who, &n);
+    if (r < 0) { return r; }
+    return load32(&who + 4);
+}
+
+# The socket in the user's own folder dir + sub. The folder can be open to
+# others, or a link that somebody made, and then the socket in it can be
+# anybody's. So the one who listens there must be this user too.
 fn _vpw_own_server(sa, dir, sub, socket, until): i64 {
     if (dir == 0) { return VANI_PIPEWIRE_NOBODY; }
     var dn = strlen(dir);
@@ -977,7 +991,11 @@ fn _vpw_own_server(sa, dir, sub, socket, until): i64 {
     if (r < 0) { return r; }
     var n = _vpw_address(sa, dir, dn, socket);
     if (n == 0) { return VANI_PIPEWIRE_NOBODY; }
-    return _vpw_connect(sa, n, until);
+    var fd = _vpw_connect(sa, n, until);
+    if (fd < 0) { return fd; }
+    if (_vpw_listener(fd) == sys_geteuid()) { return fd; }
+    sys_close(fd);
+    return VANI_PIPEWIRE_REFUSED;
 }
 
 # PulseAudio for the whole system. A test puts another path here.
@@ -1211,8 +1229,8 @@ fn vani_pipewire_delay(s): i64 {
 #   while (vani_pipewire_drain(s) == 0) { vani_pipewire_wait(s, 100); }
 #
 # That loop ends with an error when the server goes. It has no end while
-# the stream is suspended, for then nothing is heard: count the turns.
-# Writing more takes the drain back.
+# the server does not say that all was heard, and while the stream is
+# suspended nothing is: count the turns. Writing more takes the drain back.
 fn vani_pipewire_drain(s): i64 {
     var e = vani_pipewire_avail(s);
     if (e < 0) { return e; }

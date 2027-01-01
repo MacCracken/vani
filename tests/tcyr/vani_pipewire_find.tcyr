@@ -44,6 +44,17 @@ fn e_set(server, runtime, xdg) {
     _e_xdg = xdg;
 }
 
+# Who we are. After _e_same questions we are somebody else, -1: never.
+var _e_same = 0 - 1;
+
+fn sys_geteuid(): i64 {
+    var me = syscall(SYS_GETEUID);
+    if (_e_same < 0) { return me; }
+    if (_e_same == 0) { return me + 1; }
+    _e_same = _e_same - 1;
+    return me;
+}
+
 const T_MS = 1000000;
 
 var _t_now = 5000000000000;
@@ -119,14 +130,19 @@ fn t_listen(path, backlog): i64 {
 }
 
 # Look for the server. What was found is closed again and answers 1;
-# an error answers itself. The one who listens must have seen it.
+# an error answers itself. A byte has to come through to the one who
+# listens: a connection that was given up would lie in its queue too.
 fn t_find(listener): i64 {
     var fd = _vpw_find(_t_now);
     if (fd < 0) { return fd; }
+    sys_sendto(fd, "!", 1, 0x4040, 0, 0);
     sys_close(fd);
     var far = sys_accept4(listener, 0, 0, 0);
     if (far < 0) { return 0 - 1000; }        # it was another one
+    var got[8];
+    var n = sys_recvfrom(far, &got, 8, 0x40, 0, 0);
     sys_close(far);
+    if (n != 1) { return 0 - 1001; }         # found, and not taken
     return 1;
 }
 
@@ -256,6 +272,27 @@ fn test_whose_folder() {
     assert_eq(t_find(fd), VANI_PIPEWIRE_REFUSED, "a server that does not let us in");
     sys_chmod(sock, 448);
     assert_eq(t_find(fd), 1, "and lets us in again");
+    # The folder is ours, but it can be open to others, or a link that
+    # somebody made: the one who listens there has to be us as well. The
+    # first question, about the folder, is answered right here; to the
+    # second, about the server, we are somebody else than the one who listens.
+    _e_same = 1;
+    assert_eq(t_find(fd), VANI_PIPEWIRE_REFUSED, "a server of somebody else in our own folder");
+    var far = sys_accept4(fd, 0, 0, 0);
+    var heard[8];
+    assert_eq(sys_recvfrom(far, &heard, 8, 0x40, 0, 0), 0, "which hears nothing from us");
+    sys_close(far);
+    system = t_listen(_e_system, 8);
+    _e_same = 1;
+    assert_eq(t_find(system), 1, "the system's own may be somebody else's");
+    sys_close(sys_accept4(fd, 0, 0, 0));
+    _e_same = 0;
+    e_set(_e_system, 0, 0);
+    assert_eq(t_find(system), 1, "and so may the one that PULSE_SERVER names");
+    _e_same = 0 - 1;
+    e_set(0, 0, xdg);
+    sys_close(system);
+    sys_unlink(_e_system);
     sys_chmod(t_join(xdg, "/pulse"), 0);
     assert_eq(t_find(fd), VANI_PIPEWIRE_REFUSED, "a folder that is closed to us");
     sys_chmod(t_join(xdg, "/pulse"), 448);

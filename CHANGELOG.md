@@ -32,6 +32,9 @@ core ≥ 6.7.3; the module's is 6.7.22.
     this, is the clock of a film.
   - **When the server goes,** or the user ends the stream in the mixer, every call says so. A server that
     stands still ends the stream after five seconds.
+  - **Only the user's own server is taken from the user's folder:** the kernel has to say that the one who
+    listens there is the same user. Otherwise another user of the machine could put a socket into a folder
+    that is open to all, and hear what is played. `PULSE_SERVER` and the system's server may be anybody's.
   - 8,000 to 192,000 frames a second, one or two channels, `S16_LE` or `FLOAT_LE`. Linux on x86_64,
     aarch64 and riscv64. Everywhere else the open answers -38, so the same program runs on AGNOS and
     plays on the card.
@@ -66,9 +69,9 @@ core ≥ 6.7.3; the module's is 6.7.22.
 
 ### Tests
 
-- **The module against a pretend sound server** (`tests/pipewire/`), 399 rows, and 59 on where the server is
+- **The module against a pretend sound server** (`tests/pipewire/`), 399 rows, and 63 on where the server is
   found. One thread plays both sides over a socket pair, by a clock that the test moves, so the limits of
-  five seconds are exact and cost nothing. The server shares no code with the module. 82 of 83 mutants
+  five seconds are exact and cost nothing. The server shares no code with the module. 86 of 87 mutants
   are killed; the last one changes nothing that can be seen.
 - **Two fuzzers**, vani's first: single packets that end at the end of a page, and whole conversations
   with changed bytes.
@@ -83,7 +86,7 @@ core ≥ 6.7.3; the module's is 6.7.22.
 ### Verified
 
 - **1,351** assertions in `vani.tcyr`, **262** in `vani_fake_kernel.tcyr`, **399** in `vani_pipewire.tcyr`
-  and **59** in `vani_pipewire_find.tcyr`, each on x86_64 as a plain and as an optimized build, under
+  and **63** in `vani_pipewire_find.tcyr`, each on x86_64 as a plain and as an optimized build, under
   qemu-aarch64 and under qemu-riscv64; **92** in the agnos model and **4** in `vani_raw_include.tcyr`, both
   builds; **1,342** under `qemu-x86_64 -cpu qemu64`. 48 other seeds of both fuzzers, both builds.
 - Against PulseAudio 17.0 and PipeWire 1.6.12 (with WirePlumber 0.5.21), each in a sandbox without a sound
@@ -101,9 +104,9 @@ core ≥ 6.7.3; the module's is 6.7.22.
 
 - **No sound device was opened, and nobody has heard the module yet.** That takes a desktop: the two commands are
   in the roadmap under "Hardware runs". With PipeWire it needs the package `pipewire-pulse`.
-- The module has [an audit of its own](docs/audit/2027-01-01-v1.3.7-pipewire-audit.md): no finding. There was no
-  sweep of vani and no CVE sweep for the kernel, like 1.3.2 to 1.3.6: that window stays open from 2026-12-06
-  for the next minor's P(-1).
+- The module has [an audit of its own](docs/audit/2027-01-01-v1.3.7-pipewire-audit.md): one finding, the
+  planted socket above, repaired before the release. There was no sweep of vani and no CVE sweep for the
+  kernel, like 1.3.2 to 1.3.6: that window stays open from 2026-12-06 for the next minor's P(-1).
 
 ## [1.3.6] — 2026-12-30
 
